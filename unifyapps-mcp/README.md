@@ -1,0 +1,227 @@
+# UnifyApps MCP (reverse-engineered)
+
+An MCP server that drives the UnifyApps builder through the **same internal API
+its web UI uses**. Built from HAR captures of the UAT tenant. There is no
+public API contract, so this is inherently fragile — a UI release can change
+request shapes and break tools.
+
+**Division of docs:** this README is the capability map + setup. `SKILL.md` is
+the operational guide (gotchas, workflows, what's confirmed vs. guessed at a
+finer grain). When you add a tool here, check whether `SKILL.md` also needs a
+line — that's the file an agent actually reads before using this MCP.
+
+## What's here (~60 tools, all in `server.py`)
+
+### Automations
+| Tool | Endpoint | Notes |
+|------|----------|-------|
+| `list_automations` | `POST /api/lookup` | |
+| `create_automation` | `POST /api/workflow-definition` | Default node/edge scaffold if omitted |
+| `get_automation` | `GET /api/workflow-definition/{id}` | Returns `version` — needed for saves |
+| `validate_automation` | `POST /api/workflow-definition/validate` | `[]` = clean |
+| `save_automation` | `POST /api/workflow-definition/saveAndReturnViolations` | Optimistic concurrency on `version` |
+| `edit_and_save` | fetch → mutate → save | Helper; handles version for you |
+| `deploy_automation` | `POST /api/workflow-definition/{id}/deploy` | Publish. Save first. |
+| `open_editing_session` | `POST /api/collaborators/connect` | Collaborative editing lock |
+| `run_automation` | `POST /api/workflow/execute/node` | **Confirmed broken/mislabeled** — despite the docstring, it does not execute the target automation. Live-tested: it returned a `{score, totalChecks, passedChecks, success}`-shaped result, which looks like some kind of automation quality-check/linter run against the hardcoded wrapper (`694bceba315ca84a35e775e4`), not the automation's actual logic. Don't rely on it to execute anything; use `initiate_test` (mock) or a real deployed HTTP/callable trigger instead. Needs a fix or removal. |
+
+### Building blocks / lookup
+| Tool | Endpoint |
+|------|----------|
+| `get_node_catalog` | `GET /api/workflow-builder/nodes` — pass `filter_name` on a large catalog |
+| `lookup` | `POST /api/lookup` — raw pass-through to the generic query engine |
+| `whoami` | `GET /api/user-context` — health check; `auth_failed` = refresh the cookie |
+| `list_projects` | `POST /api/lookup` |
+
+### AI Agents, Topics & Tools
+| Tool | Endpoint |
+|------|----------|
+| `get_agent` | `GET /api/entity/ai_agent/{id}` (or `deployed/ai_agent/{id}`) |
+| `get_topic` | `GET /api/entity/e_topic_ai_agent/{id}` |
+| `save_agent_instructions` | `POST /api/entity/update` |
+| `deploy_agent` | via `callables_call_automation` — **production**, confirm first |
+| `list_tools` / `list_task_tools` | `POST /api/aggregation` over `e_action_ai_agent` |
+| `get_task_tool` | `GET /api/entity/e_action_ai_agent/{id}` |
+| `add_automation_as_tool` | `POST /api/entity/e_action_ai_agent/saveBulkEntities` — wraps an automation as a callable tool, task-scoped or `"GLOBAL"` |
+| `remove_task_tool` | bulk-delete, falls back to REST `DELETE` — **unconfirmed** |
+| `save_task_instructions` | via `callables_call_automation` — **replaces** the task's `toolIds`, always pass the full current list |
+| `save_entity` | `POST /api/entity/{type}/saveBulkEntities` — generic; prefer `save_task_instructions` for topics |
+
+### Governance (when a tool is offered to the agent)
+| Tool | Endpoint |
+|------|----------|
+| `get_tool_governance` | `GET /api/entity/e_action_ai_agent/{id}` |
+| `set_tool_governance` | read-before-write → `POST /api/entity/update` |
+| `build_governance_filter` | local helper, no API call |
+
+### Objects / Tables
+| Tool | Endpoint |
+|------|----------|
+| `create_object` | `POST /api/entity-type` |
+| `update_object_schema` | `POST /api/entity-type/update` |
+| `delete_object` | `POST /api/entity-type/delete/{id}` |
+| `query_object_records` | `POST /api/entity/{objectId}` |
+| `generate_json_schema` | `POST /api/utility/json/generateJsonSchema` |
+
+**Writing a record is confirmed possible, but not as an MCP tool** — it's an
+ACTION node inside an automation graph (`storage_by_unifyapps_create_record`,
+field name `record`, needs a real `resourceVersion`). See `SKILL.md`'s Objects
+section for the confirmed shape. `update_object_schema`'s actual accepted body
+shape is still unclear — a `properties` key sent to it did not show up in
+`columnCounts` on read-back; treat the schema side as unconfirmed until
+verified against a real object with columns.
+
+### Runs, debugging & testing
+| Tool | Endpoint |
+|------|----------|
+| `list_runs` | `POST /api/aggregation` — time-windowed, default 7 days |
+| `get_run_node_executions` | `POST /api/workflow-runs/node-executions` |
+| `get_executed_definition` | `POST /api/workflow-definition/executedWorkflowDefinition` |
+| `initiate_test` | `POST /api/test-workflow/initiate-test/{id}` — async MOCK run, poll for result |
+
+### Conversation observability (chain-of-thought / traceability)
+| Tool | Endpoint |
+|------|----------|
+| `list_conversations` | via `callables_call_automation` (tenant-specific automation id, env-overridable) |
+| `get_conversation_messages` | same pattern — `case_id` doubles as `sessionId` |
+| `get_trace_timeline` | same pattern — the CoT step skeleton for one message's `traceId` |
+| `get_trace_node_io` | same pattern — actual input/output of one trace step |
+| `find_user_by_contact` | `POST /api/lookup/single-key` |
+
+### Knowledge (documents `referFromKnowledge` retrieves)
+| Tool | Endpoint |
+|------|----------|
+| `list_knowledge` | `POST /api/aggregation` filtered by `accessibleTo` |
+| `get_knowledge` | `GET /api/entity/knowledge/{id}` |
+| `delete_knowledge` | `POST /api/entity/knowledge/delete/{id}` — production-visible |
+| `set_knowledge_enabled` | `POST /api/entity/knowledge/saveBulkEntities` |
+| `register_knowledge_from_source` | same — registers a doc from an **already-uploaded** file; the S3 multipart upload itself isn't automated |
+
+### Templates
+| Tool | Endpoint |
+|------|----------|
+| `list_templates` / `get_template` | `POST /api/aggregation` / `GET /api/entity/e_template/{id}` |
+| `save_template` | `POST /api/entity/update` |
+
+### Changesets — promoting assets UAT → PROD
+| Tool | Endpoint |
+|------|----------|
+| `list_changesets` | `POST /api/aggregation` |
+| `list_changeset_asset_classes` | `GET /api/changeset/metadata` |
+| `create_changeset` | `POST /api/changeset` |
+| `add_changeset_assets` | `POST /api/changeset` — call once per asset class |
+| `get_changeset` | `GET /api/changeset/{id}` |
+| `resolve_changeset_dependencies` | `POST /api/changeset/dependencies-bulk` — run before export |
+| `export_changeset` | via `callables_call_automation` — async; the password-zip download and PROD import are still manual UI steps |
+
+### Applications — the app/page builder (separate from agents/automations)
+Yes, UnifyApps low-code apps are covered too — an app shell (`e_interface`) with
+pages (`e_component`), each page a nested `blocks` tree:
+
+| Tool | Endpoint |
+|------|----------|
+| `list_applications` / `get_application` | `POST /api/aggregation` / `GET /api/entity/e_interface/{id}` |
+| `list_components` / `get_component` | `POST /api/aggregation` / `GET /api/entity/e_component/{id}` |
+| `create_application` | `hierarchical_entity(..., CREATED)` — minimal app shell |
+| `create_page` | `hierarchical_entity(..., CREATED)` — minimal page; real pages need a rich `blocks` tree |
+| `edit_page_blocks` | reads via `get_component`, saves via `hierarchical_entity(..., UPDATED)` — replaces the page's visual layout |
+| `hierarchical_entity` | `POST /api/entity/create-update-or-delete/hierarchical` — the low-level primitive; `create_application`/`create_page` wrap the common cases |
+| `deploy_application` | `POST /api/entity/e_interface/{id}/deploy` — production |
+
+The `componentType` vocabulary and style-token system are large and not
+guessable from this file alone — always `get_component` on an existing page
+and mirror its structure before hand-building a `blocks` tree.
+
+## The edit → deploy cycle (important)
+Saving uses **optimistic concurrency**: the save body must include the current
+`version` (from `get_automation`); the server bumps it on success. Saving does
+**not** deploy — call `deploy_automation` afterward to publish. Recommended flow:
+
+```
+d = get_automation(id)          # returns nodes, edges, settings, version
+# ...apply your edits to d...
+validate_automation(d)          # optional; [] means clean
+edit_and_save(id, {"name": "..."})   # or save_automation(...) directly
+deploy_automation(id)           # publish
+```
+
+The `save_automation` body top-level keys are:
+`id, name, version, settings, schemaReferences, standard, nodes, edges`.
+Node config (an app+action tool) lives inside each node's `context`
+(`appName`, `resourceName`, `resourceVersion`) and `inputs` — visible in a
+captured save body, so you can build tool nodes by mirroring that structure.
+The same read → mutate → save (→ deploy) discipline applies to agents,
+topics/tasks, templates, knowledge, and applications — see the per-section
+notes above for which endpoint each uses.
+
+## Setup
+
+```bash
+pip install -r requirements.txt
+```
+
+Set env vars (the cookie is the important one):
+
+```bash
+export UNIFYAPPS_BASE_URL="https://unifyapps.uat.belcorp.biz"
+export UNIFYAPPS_PROJECT_ID="0"
+export UNIFYAPPS_TIMEZONE="America/Lima"
+export UNIFYAPPS_COOKIE="<paste full cookie header from a logged-in request>"
+```
+
+A handful of internal automation ids (topic save, agent deploy, changeset
+export, conversation observability) are also env-overridable
+(`UNIFYAPPS_SAVE_TOPIC_AUTOMATION_ID`, `UNIFYAPPS_DEPLOY_AGENT_AUTOMATION_ID`,
+`UNIFYAPPS_EXPORT_CHANGESET_AUTOMATION_ID`, `UNIFYAPPS_OBS_*_ID`) in case they
+differ on another tenant — defaults are the ones confirmed on Belcorp UAT.
+
+### Getting the cookie
+DevTools → Network → click any `/api/...` request → Request Headers → copy the
+entire `cookie:` value. It's a **browser session cookie**, so it expires; when
+tools start returning `auth_failed`, refresh it. **You must be on the VPN** for
+the host to resolve — the MCP server runs on your machine, inside your network.
+
+### Register with Claude Desktop / Code
+```json
+{
+  "mcpServers": {
+    "unifyapps": {
+      "command": "python3",
+      "args": ["/absolute/path/to/unifyapps-mcp/server.py"],
+      "env": {
+        "UNIFYAPPS_COOKIE": "…",
+        "UNIFYAPPS_BASE_URL": "https://unifyapps.uat.belcorp.biz",
+        "UNIFYAPPS_PROJECT_ID": "0"
+      }
+    }
+  }
+}
+```
+
+## Auth model note
+The captured requests carried **no `Authorization` header** — auth is the
+session cookie alone, plus three custom headers the server generates per call:
+`x-ua-timestamp`, `x-ua-timezone`, `x-ua-trace-id`. If a future capture shows a
+bearer token or CSRF token, add it in `_headers()`.
+
+## What's still unconfirmed / rough
+See `SKILL.md`'s "Unconfirmed / rough edges" section — kept there instead of
+duplicated here so the two docs don't drift out of sync again. Short version:
+`remove_task_tool`, creating a brand-new Task/agent/template from scratch,
+reading a failed node's full error text, downloading a changeset zip, and
+uploading a *new* knowledge file are all either unconfirmed or only
+partially automated.
+
+Tip for capturing something new: DevTools → Network → filter **Fetch/XHR** →
+check **Preserve log** → one action at a time. Sanitize the `cookie` value
+before sharing (replace with `REDACTED`, keep the header name).
+
+## Fragility / etiquette
+- Internal API, no contract → expect breakage on UnifyApps updates. Keep the
+  HTTP layer (`_request`) isolated so repairs are quick.
+- This is a corporate UAT SaaS. Reverse-engineering the internal API may touch
+  the UnifyApps contract's terms — worth a heads-up to your platform lead and a
+  check on whether an official API is available before relying on this.
+- Several sections (deploy_agent, deploy_automation, changesets, governance,
+  knowledge deletes, application deploys) are **production-visible actions**.
+  Confirm with the user before calling them — see `SKILL.md` for which ones.

@@ -1,0 +1,18 @@
+{
+  "name": "isa-conversation-mcp",
+  "version": "1.0.0",
+  "description": "MCP no oficial: flujo conversacional completo con ISA (UnifyApps) para evaluación end-to-end.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.9.0",
+    "playwright": "^1.62.1",
+    "zod": "^3.23.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

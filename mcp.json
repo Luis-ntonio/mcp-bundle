@@ -1,0 +1,33 @@
+{
+  "mcpServers": {
+    "snowflake": {
+      "command": "/RUTA/A/snowflake-mcp/venv/bin/python",
+      "args": ["/RUTA/A/snowflake-mcp/server.py"],
+      "env": {
+        "SNOWFLAKE_ACCOUNT": "belcorp-iris_prod",
+        "SNOWFLAKE_USER": "tu_correo@belcorp.com",
+        "SNOWFLAKE_WAREHOUSE": "ENT_DEV_EXECUTOR_WH",
+        "SNOWFLAKE_ROLE": "ENT_DEV_EXECUTOR_FR",
+        "ALLOWED_TABLES": "ENT_PROD_DOMAIN_DB.MODEL.CONSULTORA"
+      }
+    },
+    "isa-conversation": {
+      "command": "node",
+      "args": ["/RUTA/A/isa-conversation-mcp/server.js"],
+      "env": {
+        "PRIVATE_KEY_PATH": "/RUTA/A/isa-conversation-mcp/external-login-private-key.pem",
+        "UA_ISA_API_TOKEN": "tu_token_real",
+        "PORTAL_UAT_PASSWORD": "tu_password_real"
+      }
+    },
+    "unifyapps": {
+      "command": "/RUTA/A/unifyapps-mcp/venv/bin/python",
+      "args": ["/RUTA/A/unifyapps-mcp/server.py"],
+      "env": {
+        "UNIFYAPPS_COOKIE": "pega_tu_cookie_de_sesion_aqui",
+        "UNIFYAPPS_BASE_URL": "https://unifyapps.uat.belcorp.biz",
+        "UNIFYAPPS_PROJECT_ID": "0"
+      }
+    }
+  }
+}
