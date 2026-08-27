@@ -214,6 +214,20 @@ def run_automation(automation_id: str, parameters: Optional[dict] = None,
     }
     return _request("POST", "/api/workflow/execute/node", json_body=body)
 
+@mcp.tool()
+def execute_automation(automation_id: str, parameters: Optional[dict] = None,
+                   synchronous: bool = True) -> Any:
+    """Execute an automation (POST /api/workflow/execute/node)."""
+    body = {
+        "context": {"appName": "callables", "resourceName": "callables_call_automation"},
+        "inputs": {
+            "automationId": automation_id,
+            "synchronous": synchronous,
+            "parameters": {**(parameters or {})},
+            "runtimeConnections": {}, "version": "-1",
+        },
+    }
+    return _request("POST", "/api/workflow/execute/node", json_body=body)
 
 # ----------------------------------------------------------------------------
 # Tools / building blocks
@@ -235,6 +249,65 @@ def get_node_catalog(filter_name: str = "") -> Any:
              "tags": o.get("tags"),
              "needsAuthentication": o.get("needsAuthentication")} for o in objs]
     return {"count": len(slim), "objects": slim}
+
+
+@mcp.tool()
+def get_node_schema(app_name: str, resource_name: str) -> Any:
+    """Fetch the exact input/output JSON Schema for one app+resource action.
+
+    Confirmed live (2026-08-26). GET
+    /api/workflow-builder/node/{app_name}/resource/{resource_name} — this is
+    the authoritative source for what a Data Source's `inputs`
+    (`save_data_source`) or an automation node's `inputs` must actually
+    contain: required fields, types, enum/`oneOf` constraints (e.g. a storage
+    update's `updateFields[].actionType` is one of SET/UNSET/INCREMENT/
+    DECREMENT/ADD/REMOVE/ADD_TO_SET/REMOVE_FROM_SET), and human-readable
+    field titles/help text from the `input.layout` UI hints.
+
+    **Call this before guessing a new action's input shape by analogy** — it
+    replaces needing a HAR capture for that purpose. `get_node_catalog`
+    only lists one row per app/connector (not per action); this is the
+    per-action follow-up. `app_name`/`resource_name` come from a
+    `context.appName`/`context.resourceName` pair you've already seen (e.g.
+    on an existing Data Source or automation node), or from browsing
+    get_node_catalog's results and guessing the resource name pattern
+    (`<appName>_<verb>_<noun>`, e.g. `storage_by_unifyapps_fetch_records`).
+
+    Response is trimmed — the raw endpoint also returns a large, irrelevant
+    ACL/`grants` blob (which principals can see/use this action), stripped
+    here.
+    """
+    data = _request("GET", f"/api/workflow-builder/node/{app_name}/resource/{resource_name}")
+    if not isinstance(data, dict):
+        return data
+    return {
+        "name": data.get("name"),
+        "displayName": data.get("displayName"),
+        "description": data.get("description"),
+        "resourceType": data.get("resourceType"),
+        "input": data.get("input"),
+        "output": data.get("output"),
+    }
+
+
+@mcp.tool()
+def get_automation_start_schema(automation_id: str) -> Any:
+    """Fetch the exact `parameters` schema needed to call an automation.
+
+    Confirmed live (2026-08-26). GET
+    /api/workflow-builder/lookup/start-schema/{automation_id} — returns just
+    the automation's `CALLABLE` START node's input schema (required param
+    names, types, titles), the same information `get_automation` gives you
+    buried inside `nodes[0].inputs.setup`, but as one small, direct call.
+    Use this right before building/updating a `callables_call_automation`
+    Data Source (`save_data_source`) for this automation, to get the exact
+    `inputs.parameters` keys instead of re-deriving them from the full
+    automation graph. The automation should be deployed for this to be
+    meaningful — an undeployed draft's schema can still be fetched, but the
+    Data Source calling it won't actually resolve until it's deployed
+    (see `deploy_automation`).
+    """
+    return _request("GET", f"/api/workflow-builder/lookup/start-schema/{automation_id}")
 
 
 @mcp.tool()
@@ -373,9 +446,87 @@ def create_object(object_id: str, name: str, plural_name: str,
 
 
 @mcp.tool()
+def get_object(object_id: str) -> Any:
+    """Fetch a custom object/table (entity-type) with its full schema.
+
+    GET /api/entity-type?entityType={id}. Returns the object including its
+    `version`, `input.schema` and `schema.schema` (the column definitions), and
+    `columnCounts`. Read this before editing columns.
+    """
+    return _request("GET", f"/api/entity-type?entityType={object_id}")
+
+
+@mcp.tool()
 def update_object_schema(entity_type: dict) -> Any:
-    """Update an object's schema (columns). POST /api/entity-type/update."""
+    """Update an object's schema by sending the FULL entity-type object.
+
+    POST /api/entity-type/update. Low-level primitive. IMPORTANT: columns live
+    in TWO mirrored places that MUST stay identical — `input.schema.properties`
+    AND `schema.schema.properties` — plus the `required` array and the current
+    `version`. If you edit one copy but not the other, the update silently
+    corrupts the schema. Prefer add_object_column / remove_object_column, which
+    keep both copies in sync for you. Get the object first with get_object.
+    """
     return _request("POST", "/api/entity-type/update", json_body=entity_type)
+
+
+def _col_containers(obj: dict):
+    """Return the two properties dicts (input + schema) that must stay in sync."""
+    inp = obj.setdefault("input", {}).setdefault("schema", {})
+    inp.setdefault("properties", {})
+    inp.setdefault("required", [])
+    sch = obj.setdefault("schema", {}).setdefault("schema", {})
+    sch.setdefault("properties", {})
+    sch.setdefault("required", [])
+    return inp, sch
+
+
+@mcp.tool()
+def add_object_column(object_id: str, column_id: str, title: str,
+                      col_type: str = "string", required: bool = False,
+                      searchable: bool = True, sortable: bool = True,
+                      filterable: bool = True, primary_key: bool = False,
+                      unique_key: bool = False, name_field: bool = False) -> Any:
+    """Add a column to a custom object's schema (read-before-write).
+
+    Confirmed. Fetches the object, adds the column to BOTH mirrored schema
+    copies (input.schema and schema.schema) and the required arrays if needed,
+    then saves via /api/entity-type/update with the current version. `col_type`
+    is a JSON-schema type ("string", "number", "boolean", "integer", ...).
+
+    This is the safe way to add a column — it keeps the two schema copies
+    identical, which the raw update requires.
+    """
+    obj = get_object(object_id)
+    if not isinstance(obj, dict) or "version" not in obj:
+        return {"error": "could_not_fetch_object", "detail": obj}
+    col = {"type": col_type, "title": title, "searchable": searchable,
+           "sortable": sortable, "filterable": filterable,
+           "primaryKey": primary_key, "uniqueKey": unique_key,
+           "nameField": name_field}
+    for container in _col_containers(obj):
+        container["properties"][column_id] = col
+        if required and column_id not in container["required"]:
+            container["required"].append(column_id)
+    return _request("POST", "/api/entity-type/update", json_body=obj)
+
+
+@mcp.tool()
+def remove_object_column(object_id: str, column_id: str) -> Any:
+    """Remove a column from a custom object's schema (read-before-write).
+
+    Confirmed. Fetches the object, deletes the column from BOTH mirrored schema
+    copies and the required arrays, then saves with the current version. Keeps
+    the two copies in sync so the update doesn't corrupt the schema.
+    """
+    obj = get_object(object_id)
+    if not isinstance(obj, dict) or "version" not in obj:
+        return {"error": "could_not_fetch_object", "detail": obj}
+    for container in _col_containers(obj):
+        container["properties"].pop(column_id, None)
+        if column_id in container["required"]:
+            container["required"].remove(column_id)
+    return _request("POST", "/api/entity-type/update", json_body=obj)
 
 
 @mcp.tool()
@@ -483,16 +634,29 @@ def list_runs(workflow_id: str, days: int = 7, since_ms: Optional[int] = None,
 
 
 @mcp.tool()
-def get_run_node_executions(execution_instance_id: str) -> Any:
-    """Per-node execution detail for a run (status, skipped, retries, timing)."""
+def get_run_node_executions(execution_instance_id: str, workflow_id: str,
+                            deployed_workflow_id: str, test: bool = False) -> Any:
+    """Per-node execution detail for a run (status, skipped, retries, timing).
+
+    Needs `workflow_id` + `deployed_workflow_id` (from get_automation's
+    deploymentState.deployedDefinitionId, or from get_test_run_status's
+    DEPLOYED_WORKFLOW_ID for a test run) — confirmed live 2026-08-26 via HAR:
+    without the matching executedWorkflowDefinitionRequest the endpoint 500s
+    with "'deployedWorkflowId' cannot be null or empty". Set test=True for a
+    run started via initiate_test (get_test_run_status is usually simpler
+    for those — this gives per-NODE timing, that gives per-RUN status)."""
     body = {"aggregationQuery": {
-        "entityType": "WORKFLOW_NODE_EXECUTION", "group": "PLATFORM",
+        "entityType": "WORKFLOW_NODE_EXECUTION", "group": "TEST_WORKFLOW_EXECUTION" if test else "PLATFORM",
         "projections": [{"name": "CURRENT_NODE_ID", "projections": [
             {"name": "CURRENT_NODE_ID", "aggregationFunction": "GROUP"},
             {"name": "ENTRY_TIME", "aggregationFunction": "MAX"},
             {"name": "EXIT_TIME", "aggregationFunction": "MAX_BY",
              "additional": {"AGGREGATE_BY": "ENTRY_TIME"}},
             {"name": "STATUS", "aggregationFunction": "MAX_BY",
+             "additional": {"AGGREGATE_BY": "ENTRY_TIME"}},
+            {"name": "ROOT_EXECUTION_INSTANCE_ID", "aggregationFunction": "MAX_BY",
+             "additional": {"AGGREGATE_BY": "ENTRY_TIME"}},
+            {"name": "PARENT_EXECUTION_INSTANCE_ID", "aggregationFunction": "MAX_BY",
              "additional": {"AGGREGATE_BY": "ENTRY_TIME"}},
             {"name": "EXECUTION_INSTANCE_ID", "aggregationFunction": "MAX_BY",
              "additional": {"AGGREGATE_BY": "ENTRY_TIME"}},
@@ -502,8 +666,20 @@ def get_run_node_executions(execution_instance_id: str) -> Any:
              "additional": {"AGGREGATE_BY": "ENTRY_TIME"}},
         ]}],
         "filter": {"op": "AND", "values": [
-            {"op": "IN", "field": "EXECUTION_INSTANCE_ID",
-             "values": [execution_instance_id]}]},
+            {"op": "IN", "field": "DEPLOYED_WORKFLOW", "values": [deployed_workflow_id]},
+            {"op": "OR", "values": [
+                {"op": "IN", "field": "EXECUTION_INSTANCE_ID", "values": [execution_instance_id]},
+                {"op": "AND", "values": [
+                    {"op": "MISSING", "field": "TRIGGER_INSTANCE_ID", "values": ["true"]},
+                    {"op": "IN", "field": "ROOT_EXECUTION_INSTANCE_ID", "values": [execution_instance_id]},
+                    {"op": "IN", "field": "CONCURRENT_EXECUTION", "values": ["true"]},
+                ]},
+                {"op": "IN", "field": "TRIGGER_INSTANCE_ID", "values": [execution_instance_id]},
+            ]},
+        ]},
+        "page": {"limit": 999, "offset": 0},
+    }, "executedWorkflowDefinitionRequest": {
+        "deployedWorkflowId": deployed_workflow_id, "test": test, "workflowId": workflow_id,
     }}
     return _request("POST", "/api/workflow-runs/node-executions", json_body=body)
 
@@ -518,11 +694,48 @@ def get_executed_definition(deployed_workflow_id: str, test: bool = False) -> An
 @mcp.tool()
 def initiate_test(automation_id: str, payload: dict,
                   workflow_definition: dict) -> Any:
-    """Start a test run (MOCK) with mock inputs. Returns {runId}. Async — poll."""
+    """Start a test run (MOCK) with mock inputs. Returns {runId}. Async — poll
+    with get_test_run_status(run_id) to see STATUS/FAILED_NODES/output — do
+    NOT use get_run_node_executions or run_automation for this, they expect a
+    real (non-test) run and will error or return the wrong thing."""
     body = {"payload": payload, "type": "MOCK",
             "workflowDefinition": workflow_definition}
     return _request("POST", f"/api/test-workflow/initiate-test/{automation_id}",
                     json_body=body)
+
+
+@mcp.tool()
+def get_test_run_status(run_id: str) -> Any:
+    """Poll the status of a run started by initiate_test.
+
+    Confirmed live (2026-08-26) via HAR capture of the builder's own "Test"
+    button. POST /api/aggregation, entityType WORKFLOW_EXECUTION, group
+    TEST_WORKFLOW_EXECUTION, filtered by ID=run_id — this is what the
+    builder itself polls after calling initiate-test. Returns STATUS
+    (RUNNING/COMPLETED/FAILED), FAILED_NODES (list of node ids that failed,
+    if any), and START_NODE_OUTPUT (the payload the run actually started
+    with). This does NOT include the failing node's error message/detail —
+    only that it failed. For the node's real inputs/outputs use
+    get_executed_definition with the returned DEPLOYED_WORKFLOW_ID and
+    test=True, or re-run the same failing action for real (e.g. via
+    execute_automation on a tiny wrapper automation) to see the raw HTTP
+    error.
+    """
+    body = {
+        "entityType": "WORKFLOW_EXECUTION", "group": "TEST_WORKFLOW_EXECUTION",
+        "projections": [{"name": n} for n in (
+            "START_TIME", "END_TIME", "STATUS", "ID", "RUN_TIME_TYPE",
+            "EXECUTION_TIME", "DEPLOYED_WORKFLOW_ID",
+            "ROOT_EXECUTION_INSTANCE_ID", "PARENT_EXECUTION_INSTANCE_ID",
+            "DEBUGGED", "START_NODE_OUTPUT", "OTEL_TRACE_ID", "FAILED_NODES")],
+        "filter": {"op": "IN", "field": "ID", "values": [run_id]},
+        "page": {"limit": 30, "offset": 0},
+    }
+    res = _request("POST", "/api/aggregation", json_body=body)
+    if isinstance(res, dict) and "objects" in res:
+        runs = [o.get("columns", {}) for o in res["objects"]]
+        return {"runId": run_id, "count": len(runs), "runs": runs}
+    return res
 
 
 # ----------------------------------------------------------------------------
@@ -992,17 +1205,139 @@ def get_component(component_id: str) -> Any:
 
 
 @mcp.tool()
+def get_data_source(data_source_id: str) -> Any:
+    """Fetch a page/app data source (e_data_source) by id. Base64-decoded.
+
+    Referenced by UI blocks (e.g. a Table's `content.dataSourceId`) via
+    `get_component`, but the data source itself is a separate top-level
+    entity — `e_component.properties.dataSources` is typically empty even
+    when its blocks reference real data source ids. Read this before wiring
+    a new Table/chart/dropdown to data so you can mirror a real data source's
+    shape (query type, entityType, filters, pagination) instead of guessing.
+    """
+    return _request("GET", f"/api/entity/e_data_source/{data_source_id}")
+
+
+@mcp.tool()
+def save_data_source(interface_page_id: str, context: dict, inputs: dict,
+                     name: Optional[str] = None,
+                     data_source_id: Optional[str] = None,
+                     run_behaviour: str = "manual",
+                     advanced_options: Optional[dict] = None) -> Any:
+    """Create or update a Data Source (e_data_source) — confirmed via HAR capture.
+
+    A Data Source is how a page/app UI calls an automation or a storage action
+    (fetch/update records, etc.) in response to an event — e.g. a button's
+    onClick fires `{actionType: "controlDataSource", payload: {dataSourceId,
+    method: "trigger"}}` (set that on a block via edit_page_blocks). There is
+    no separate "wire a button to an automation" primitive; the button always
+    targets a Data Source, and the Data Source holds the actual call.
+
+    `interface_page_id` — scope matters: pass a specific page's component id
+    (from get_component) to let this data source's `inputs` expressions bind to
+    THAT page's block state (e.g. a Table's `selectedRow`); pass
+    `"e_global_<interfaceId>"` for an app-global data source, which can only
+    bind to Environment Variables/User Context/Application/Location/Theme/
+    Utilities — never to page block state. Prefer page-scoped unless you
+    specifically need the data source shared across pages.
+
+    `context` — which action to call, e.g.:
+      - Call an automation: `{"appName": "callables",
+        "resourceName": "callables_call_automation", "resourceVersion": 1219}`
+      - Fetch records: `{"appName": "storage_by_unifyapps",
+        "resourceName": "storage_by_unifyapps_fetch_records"}`
+      - Update record fields by id: `{"appName": "storage_by_unifyapps",
+        "resourceName": "storage_by_unifyapps_update_record_fields_by_id"}`
+      (resourceVersion is optional — the platform resolves the latest if
+      omitted; include it if you copied it from a confirmed example.)
+
+    `inputs` — action-specific. For `callables_call_automation`:
+      `{"automationId": "<id>", "version": "-1", "synchronous": false,
+        "distributeLoad": false, "parameters": {"<param>": "{{ <expr> }}"}}`.
+      **The target automation must be DEPLOYED** (deploy_automation) or the
+      builder's schema-validation lookup fails with "Related
+      DEPLOYED_WORKFLOW_DEFINITION not found" and the data source won't
+      resolve at runtime — a draft-only automation is not callable this way.
+      Bind a parameter to page block state the same way page blocks do, e.g.
+      `"{{ <tableBlockId>['selectedRow']['properties']['<field>'] }}"` for a
+      Table's selected row, or `"{{ <textInputBlockId>['value'] }}"` for a
+      TextInput's live value (unconfirmed key name — verify by reading back
+      with get_data_source; if the bound value comes back `undefined` at
+      preview time the key guess was wrong).
+
+    `run_behaviour` — **defaults to `"manual"` here deliberately, opposite of
+    the builder UI's own default.** The UI defaults new data sources to
+    `"automatic"`, which executes the moment the associated component becomes
+    visible on the UI *and re-executes whenever its dependent pills change* —
+    for a data source that calls a real, cost-incurring automation this can
+    fire it just by opening the page. Only pass `"automatic"` if you have
+    confirmed that's actually safe for this specific data source (e.g. a
+    read-only fetch).
+
+    Omit `data_source_id` to create a new one; pass it to update an existing
+    one (its current `interfacePageId`/`context`/etc. are preserved except for
+    what you override — this fetches first, then merges). Triggering a real
+    automation is production-visible; confirm before pointing this at
+    anything cost-incurring.
+    """
+    body: dict = {
+        "metadata": {"isManuallyRenamed": name is not None},
+        "advancedOptions": advanced_options if advanced_options is not None else {
+            "refetchOnWindowFocus": True,
+            "timing": {"runQueryOnPageLoad": False, "runQueryPeriodically": False},
+            "runBehaviour": run_behaviour,
+        },
+        "context": context,
+        "type": "APPLICATION",
+        "interfacePageId": interface_page_id,
+        "inputs": inputs,
+        "dpOn": [],
+    }
+    if name:
+        body["name"] = name
+
+    if data_source_id:
+        current = get_data_source(data_source_id)
+        if isinstance(current, dict) and "properties" in current:
+            current["properties"].update(body)
+            return hierarchical_entity(current, request_type="UPDATED")
+        entity = {"id": data_source_id, "entityType": "e_data_source", "properties": body}
+        return hierarchical_entity(entity, request_type="UPDATED")
+
+    entity = {"entityType": "e_data_source", "properties": body}
+    return hierarchical_entity(entity, request_type="CREATED")
+
+
+@mcp.tool()
+def delete_data_source(data_source_id: str) -> Any:
+    """Delete a Data Source (e_data_source) via the hierarchical endpoint.
+
+    Fetches the entity first (needed for the DELETE call shape), then deletes.
+    Unwiring any block event that still points at this data source's id is a
+    separate step (edit_page_blocks) — deleting the data source does not clean
+    up references to it, and a dangling `dataSourceId` in a block's `events`
+    will silently no-op when clicked.
+    """
+    current = get_data_source(data_source_id)
+    if not isinstance(current, dict) or "properties" not in current:
+        return {"error": "could_not_fetch_data_source", "detail": current}
+    return hierarchical_entity(current, request_type="DELETED")
+
+
+@mcp.tool()
 def hierarchical_entity(entity: dict, request_type: str = "CREATED",
                         ignore_version: bool = True,
                         ui_identifier: Optional[str] = None) -> Any:
-    """Create/update/delete an app or page via the hierarchical endpoint.
+    """Create/update/delete an entity via the hierarchical endpoint.
 
-    POST /api/entity/create-update-or-delete/hierarchical. Confirmed — this is
-    how the builder creates the app (e_interface) and its pages (e_component).
+    POST /api/entity/create-update-or-delete/hierarchical. Confirmed for
+    e_interface (app), e_component (page), and e_data_source — the builder
+    uses this same endpoint for all three (confirmed via HAR capture of the
+    Data panel's save calls, not just app/page saves).
 
     `entity` is the full entity object (entityType + properties). `request_type`
     is CREATED / UPDATED / DELETED. This is the low-level primitive; prefer
-    create_application / create_page for the common cases.
+    create_application / create_page / save_data_source for the common cases.
 
     Editing a live app is production-visible — confirm before UPDATE/DELETE on a
     deployed app.
@@ -1047,6 +1382,10 @@ def create_page(interface_id: str, name: str, slug: str,
     read an existing one with get_component and adapt its blocks/layout.
 
     Production-visible once deployed — confirm before adding to a live app.
+
+    This does NOT add the page to the app's nav menu — it's only reachable
+    via a direct URL or a `navigateToPage` event until you also call
+    `add_page_to_navigation` with this call's response's `entity.id`.
     """
     if layout is None:
         layout = {"body": "root_id"}
@@ -1060,6 +1399,70 @@ def create_page(interface_id: str, name: str, slug: str,
         "interfaceType": "application", "componentType": "PAGE",
         "name": name, "slug": slug, "publicAccess": public_access}}
     return hierarchical_entity(entity, request_type="CREATED")
+
+
+@mcp.tool()
+def add_page_to_navigation(interface_id: str, page_id: str, name: str, slug: str,
+                           icon: Optional[str] = None, active_icon: Optional[str] = None,
+                           public: bool = False, set_as_default: bool = False) -> Any:
+    """Register a page in the app's sidebar/nav menu — confirmed via HAR capture.
+
+    `create_page` only creates the page's `e_component`; it does NOT make the
+    page appear in the app's nav menu. The builder's own page-creation flow
+    does four things together on the app (`e_interface`) entity, which this
+    tool replicates:
+      1. Appends `{"name", "id": "nav_<random>", "type": "PAGE", "pageId":
+         <page_id>, "slug", "icon"?, "activeIcon"?}` to
+         `properties.navigation.primary[]` (this is what actually renders in
+         the sidebar).
+      2. Sets `properties.interfacePageIdVsSlugMap[page_id] = slug`.
+      3. Appends `page_id` to `properties.paths.f_root.children[]`.
+      4. Sets `properties.entityDetailsMap[page_id] = {"slug", "isPublic":
+         public, "type": "PAGE"}`.
+      If `set_as_default` is true, also sets
+      `properties.navigation.defaultPageId = page_id` (the app's landing
+      page).
+
+    A page not registered here is still fully reachable via a `navigateToPage`
+    event (payload.pageId = the page's **slug**, not this id) or a direct
+    URL — this tool only controls whether it shows up in the menu.
+
+    `page_id` and `slug` must match the page's actual `e_component` id and
+    `slug` (from `create_page`'s response / `get_component`) — mismatches
+    here won't error, they'll just produce a nav entry that links somewhere
+    wrong or nowhere.
+
+    Production-visible once the app is (re)deployed; confirm first.
+    """
+    app = get_application(interface_id)
+    if not isinstance(app, dict) or "properties" not in app:
+        return {"error": "could_not_fetch_application", "detail": app}
+    props = app["properties"]
+
+    nav = props.setdefault("navigation", {})
+    primary = nav.setdefault("primary", [])
+    entry = {"name": name, "id": "nav_" + "".join(
+                secrets.choice(string.ascii_letters + string.digits) for _ in range(5)),
+             "type": "PAGE", "pageId": page_id, "slug": slug}
+    if icon:
+        entry["icon"] = icon
+    if active_icon:
+        entry["activeIcon"] = active_icon
+    primary.append(entry)
+    if set_as_default:
+        nav["defaultPageId"] = page_id
+
+    props.setdefault("interfacePageIdVsSlugMap", {})[page_id] = slug
+
+    paths = props.setdefault("paths", {})
+    f_root = paths.setdefault("f_root", {"id": "f_root", "segment": "", "children": [], "path": "/"})
+    if page_id not in f_root.setdefault("children", []):
+        f_root["children"].append(page_id)
+
+    props.setdefault("entityDetailsMap", {})[page_id] = {
+        "slug": slug, "isPublic": public, "type": "PAGE"}
+
+    return hierarchical_entity(app, request_type="UPDATED")
 
 
 @mcp.tool()
