@@ -17,7 +17,9 @@ unifyapps-mcp/                <- MCP que maneja el builder de UnifyApps (agentes
   server.py                     applications/páginas, objects, changesets, governance...) — el
   requirements.txt               más grande de los cuatro, ~60 tools. Python.
   README.md
-  SKILL.md
+skills/                       <- skills que se suben al repo (fuente de verdad)
+  unifyapps/                  <- split SKILL.md + automations/agents/applications/platform
+unifyapps-skill-split.md      <- cómo copiar el split a Cursor/Claude + catálogo de cada tool
 isa-eval-skill/               <- skill que orquesta snowflake + isa-conversation para evaluar a ISA
   SKILL.md
 ```
@@ -103,12 +105,16 @@ que estabas parado al correr el comando.
 
 - `isa-eval-skill/SKILL.md` — orquesta `snowflake` + `isa-conversation` para
   correr evaluaciones conversacionales end-to-end.
-- `unifyapps-mcp/SKILL.md` — guía operativa para el MCP de UnifyApps (gotchas,
-  flujos comunes, qué está confirmado vs. no). Cárgala junto con ese MCP.
+- **UnifyApps (split)** — vive en **`skills/unifyapps/`** (eso es lo que se
+  sube al repo). Índice + `automations.md` / `agents.md` /
+  `applications.md` / `platform.md`. Cómo copiarlo a
+  `~/.cursor/skills/unifyapps/` (y al proyecto), cómo agregar un módulo, y
+  la descripción de **cada** tool del MCP:
+  **[unifyapps-skill-split.md](unifyapps-skill-split.md)**.
 
-Ninguna se "instala" como un MCP — son la receta que le dice a Claude cómo usar
-las tools. Súbelas como skill en tu cuenta (o pégalas donde tu entorno lea
-skills) una vez que los MCPs correspondientes estén conectados.
+Ninguna se "instala" como un MCP — son la receta que le dice al agente cómo
+usar las tools. Tras clonar o hacer pull, copia `skills/unifyapps/` a las
+rutas de Cursor/Claude (paso 1.1 del `.md` de arriba).
 
 ## Notas rápidas
 

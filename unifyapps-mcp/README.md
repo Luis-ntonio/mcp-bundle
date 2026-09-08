@@ -5,10 +5,15 @@ its web UI uses**. Built from HAR captures of the UAT tenant. There is no
 public API contract, so this is inherently fragile — a UI release can change
 request shapes and break tools.
 
-**Division of docs:** this README is the capability map + setup. `SKILL.md` is
-the operational guide (gotchas, workflows, what's confirmed vs. guessed at a
-finer grain). When you add a tool here, check whether `SKILL.md` also needs a
-line — that's the file an agent actually reads before using this MCP.
+**Division of docs:** this README is the capability map + setup. The
+operational guide is the **split skill** (index `SKILL.md` +
+`automations.md` / `agents.md` / `applications.md` / `platform.md`),
+canonical copy ships in this bundle at `skills/unifyapps/` (sibling of
+this folder). How to copy that split into Cursor/Claude, how to add a
+module, and a per-tool description:
+[../unifyapps-skill-split.md](../unifyapps-skill-split.md). When you add a
+tool here, add a row there **and** a gotcha in the matching module — that
+is what an agent reads before using this MCP.
 
 ## What's here (~60 tools, all in `server.py`)
 
@@ -69,8 +74,8 @@ line — that's the file an agent actually reads before using this MCP.
 
 **Writing a record is confirmed possible, but not as an MCP tool** — it's an
 ACTION node inside an automation graph (`storage_by_unifyapps_create_record`,
-field name `record`, needs a real `resourceVersion`). See `SKILL.md`'s Objects
-section for the confirmed shape. `update_object_schema`'s actual accepted body
+field name `record`, needs a real `resourceVersion`). See `platform.md`
+(Objects) in the split skill for the confirmed shape. `update_object_schema`'s actual accepted body
 shape is still unclear — a `properties` key sent to it did not show up in
 `columnCounts` on read-back; treat the schema side as unconfirmed until
 verified against a real object with columns.
@@ -210,8 +215,9 @@ session cookie alone, plus three custom headers the server generates per call:
 bearer token or CSRF token, add it in `_headers()`.
 
 ## What's still unconfirmed / rough
-See `SKILL.md`'s "Unconfirmed / rough edges" section — kept there instead of
-duplicated here so the two docs don't drift out of sync again. Short version:
+See the split skill modules (`automations.md` / `agents.md` /
+`applications.md` / `platform.md`) for unconfirmed edges — kept there
+instead of duplicated here so the docs don't drift. Short version:
 `remove_task_tool`, creating a brand-new Task/agent/template from scratch,
 reading a failed node's full error text, downloading a changeset zip, and
 uploading a *new* knowledge file are all either unconfirmed or only
@@ -229,4 +235,5 @@ before sharing (replace with `REDACTED`, keep the header name).
   check on whether an official API is available before relying on this.
 - Several sections (deploy_agent, deploy_automation, changesets, governance,
   knowledge deletes, application deploys) are **production-visible actions**.
-  Confirm with the user before calling them — see `SKILL.md` for which ones.
+  Confirm with the user before calling them — see the split skill index
+  (`SKILL.md`) for which ones.
