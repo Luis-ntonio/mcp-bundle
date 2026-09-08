@@ -16,10 +16,12 @@ line — that's the file an agent actually reads before using this MCP.
 | Tool | Endpoint | Notes |
 |------|----------|-------|
 | `list_automations` | `POST /api/lookup` | |
-| `create_automation` | `POST /api/workflow-definition` | Default node/edge scaffold if omitted |
+| `create_automation` | `POST /api/workflow-definition` | Optional `project_id` / `tags`; relocates via update if create ignores them |
 | `get_automation` | `GET /api/workflow-definition/{id}` | Returns `version` — needed for saves |
 | `validate_automation` | `POST /api/workflow-definition/validate` | `[]` = clean |
-| `save_automation` | `POST /api/workflow-definition/saveAndReturnViolations` | Optimistic concurrency on `version` |
+| `save_automation` | `POST /api/workflow-definition/saveAndReturnViolations` | Optimistic concurrency on `version`. Does **not** send `projectId`/`tags` |
+| `update_automation_meta` | `POST /api/workflow-definition/update/{id}` | HAR 2026-09-08: move `project_id` and/or set `tags` (full definition + version) |
+| `delete_automation` | `POST /api/workflow-definition/delete/{id}` | HAR 2026-09-08: irreversible, confirm first |
 | `edit_and_save` | fetch → mutate → save | Helper; handles version for you |
 | `deploy_automation` | `POST /api/workflow-definition/{id}/deploy` | Publish. Save first. |
 | `open_editing_session` | `POST /api/collaborators/connect` | Collaborative editing lock |
@@ -28,7 +30,9 @@ line — that's the file an agent actually reads before using this MCP.
 ### Building blocks / lookup
 | Tool | Endpoint |
 |------|----------|
-| `get_node_catalog` | `GET /api/workflow-builder/nodes` — pass `filter_name` on a large catalog |
+| `get_node_catalog` | `GET /api/workflow-builder/nodes` — one row per app; pass `filter_name` |
+| `list_app_actions` | `GET /api/workflow-builder/node/{app}/resources?resourceType=ACTION` — HAR 2026-09-08 (S3: `amazon_s3`; includes `description`/`tags`) |
+| `get_node_schema` | `GET /api/workflow-builder/node/{app}/resource/{resource}` — input/output + `SCHEMA_AND_LAYOUT` |
 | `lookup` | `POST /api/lookup` — raw pass-through to the generic query engine |
 | `whoami` | `GET /api/user-context` — health check; `auth_failed` = refresh the cookie |
 | `list_projects` | `POST /api/lookup` |
@@ -57,11 +61,11 @@ line — that's the file an agent actually reads before using this MCP.
 ### Objects / Tables
 | Tool | Endpoint |
 |------|----------|
-| `create_object` | `POST /api/entity-type` |
+| `create_object` | `POST /api/entity-type` | **`project_id` required** (no default 20) |
 | `update_object_schema` | `POST /api/entity-type/update` |
 | `delete_object` | `POST /api/entity-type/delete/{id}` |
 | `query_object_records` | `POST /api/entity/{objectId}` |
-| `generate_json_schema` | `POST /api/utility/json/generateJsonSchema` |
+| `generate_json_schema` | `POST /api/utility/json/generateJsonSchema` — pass `http_node=True` for HTTP `bodySchema`/`responseSchema` (HAR 2026-09-08) |
 
 **Writing a record is confirmed possible, but not as an MCP tool** — it's an
 ACTION node inside an automation graph (`storage_by_unifyapps_create_record`,
@@ -75,7 +79,8 @@ verified against a real object with columns.
 | Tool | Endpoint |
 |------|----------|
 | `list_runs` | `POST /api/aggregation` — time-windowed, default 7 days |
-| `get_run_node_executions` | `POST /api/workflow-runs/node-executions` |
+| `get_run_node_executions` | `POST /api/workflow-runs/node-executions` | Status/timing per node, not the error text |
+| `get_run_node_error` | `POST /api/lookup` `WORKFLOW_VARIABLE` | HAR 2026-09-08: `payload.message` (e.g. CollectSlotTerminated) |
 | `get_executed_definition` | `POST /api/workflow-definition/executedWorkflowDefinition` |
 | `initiate_test` | `POST /api/test-workflow/initiate-test/{id}` — async MOCK run, poll for result |
 

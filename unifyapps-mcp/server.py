@@ -118,8 +118,15 @@ def list_automations(query: str = "", limit: int = 30, offset: int = 0) -> Any:
 @mcp.tool()
 def create_automation(name: str, description: str = "",
                       nodes: Optional[list] = None, edges: Optional[list] = None,
-                      draft: bool = True) -> Any:
-    """Create/save an automation graph (POST /api/workflow-definition)."""
+                      draft: bool = True, project_id: Optional[int] = None,
+                      tags: Optional[list] = None) -> Any:
+    """Create/save an automation graph (POST /api/workflow-definition).
+
+    Without ``project_id`` the graph lands in the tenant global bucket
+    (typically project 0). Pass ``project_id`` from ``list_projects``; if
+    create ignores it, this tool relocates via ``update_automation_meta``
+    (HAR 2026-09-08). There is no MCP move besides that update.
+    """
     if nodes is None:
         nodes = [
             {"id": "_START1", "title": "Select a trigger event", "type": "START",
@@ -132,7 +139,28 @@ def create_automation(name: str, description: str = "",
         edges = []
     body = {"nodes": nodes, "edges": edges, "name": name,
             "description": description, "draft": draft}
-    return _request("POST", "/api/workflow-definition", json_body=body)
+    if project_id is not None:
+        body["projectId"] = project_id
+    if tags is not None:
+        body["tags"] = tags
+    created = _request("POST", "/api/workflow-definition", json_body=body)
+    if not isinstance(created, dict) or "id" not in created:
+        return created
+    misplaced = (
+        (project_id is not None and created.get("projectId") != project_id)
+        or (tags is not None and created.get("tags") != tags)
+    )
+    if not misplaced:
+        return created
+    moved = update_automation_meta(
+        created["id"], project_id=project_id, tags=tags)
+    if isinstance(moved, dict) and moved.get("error"):
+        return {
+            "created": created,
+            "relocate_error": moved,
+            "hint": "Created but still in the global bucket. Call update_automation_meta.",
+        }
+    return moved
 
 
 @mcp.tool()
@@ -165,6 +193,45 @@ def save_automation(automation_id: str, name: str, version: int, nodes: list,
     }
     return _request("POST", "/api/workflow-definition/saveAndReturnViolations",
                     json_body=body)
+
+
+@mcp.tool()
+def update_automation_meta(automation_id: str, project_id: Optional[int] = None,
+                           tags: Optional[list] = None,
+                           name: Optional[str] = None) -> Any:
+    """Move an automation to a project and/or set tags (HAR 2026-09-08).
+
+    ``save_automation`` does **not** send ``projectId`` or ``tags``. The
+    builder does: GET the definition, mutate those fields, POST the full
+    object to ``/api/workflow-definition/update/{id}`` with the current
+    ``version``. Pass at least one of ``project_id``, ``tags``, ``name``.
+    """
+    if project_id is None and tags is None and name is None:
+        return {"error": "nothing_to_update",
+                "hint": "Pass project_id and/or tags and/or name."}
+    current = get_automation(automation_id)
+    if not isinstance(current, dict) or "version" not in current:
+        return {"error": "could_not_fetch_current", "detail": current}
+    if project_id is not None:
+        current["projectId"] = project_id
+    if tags is not None:
+        current["tags"] = tags
+    if name is not None:
+        current["name"] = name
+        current["lcName"] = name.lower()
+    return _request("POST", f"/api/workflow-definition/update/{automation_id}",
+                    json_body=current)
+
+
+@mcp.tool()
+def delete_automation(automation_id: str) -> Any:
+    """Delete an automation. Irreversible.
+
+    HAR 2026-09-08: POST /api/workflow-definition/delete/{id} with empty
+    body returns ``true``. Confirm with the user first — shared-tenant
+    drafts created via MCP used to be UI-only to clean up.
+    """
+    return _request("POST", f"/api/workflow-definition/delete/{automation_id}")
 
 
 @mcp.tool()
@@ -252,6 +319,50 @@ def get_node_catalog(filter_name: str = "") -> Any:
 
 
 @mcp.tool()
+def list_app_actions(app_name: str, resource_type: str = "ACTION") -> Any:
+    """List actions inside one connector/app (HAR 2026-09-08).
+
+    ``get_node_catalog`` returns one row per app. The builder then calls
+    GET /api/workflow-builder/node/{appName}/resources?resourceType=ACTION
+    (also used for ``if_else``, ``callables``, …). Pass the catalog
+    ``name`` as ``app_name`` (e.g. ``callables``, ``storage_by_unifyapps``).
+    Then ``get_node_schema(app_name, resource_name)`` for the input schema.
+
+    ``name`` is the ``resourceName`` you put on the node (often NOT a
+    slug of ``displayName`` — e.g. UI "List files in bucket" is
+    ``amazon_s3_list_files_in_bucket_batch``). ``description`` and ``tags``
+    match the builder picker; UI groups like Buckets/Files/Others are
+    frontend-only. ``resource_type="TRIGGER"`` lists start-node triggers
+    for the same app.
+    """
+    data = _request(
+        "GET",
+        f"/api/workflow-builder/node/{app_name}/resources?resourceType={resource_type}",
+    )
+    if not isinstance(data, dict) or "objects" not in data:
+        return data
+    slim = []
+    for o in data.get("objects") or []:
+        if not isinstance(o, dict):
+            continue
+        slim.append({
+            "id": o.get("id"),
+            "name": o.get("name"),
+            "lcName": o.get("lcName"),
+            "displayName": o.get("displayName"),
+            "description": o.get("description"),
+            "tags": o.get("tags"),
+            "nodeType": o.get("nodeType") or o.get("type"),
+            "hidden": o.get("hidden"),
+            "async": o.get("async"),
+            "resourceType": o.get("resourceType"),
+        })
+    return {"appName": app_name, "resourceType": resource_type,
+            "count": len(slim), "hasMore": data.get("hasMore"),
+            "objects": slim}
+
+
+@mcp.tool()
 def get_node_schema(app_name: str, resource_name: str) -> Any:
     """Fetch the exact input/output JSON Schema for one app+resource action.
 
@@ -263,6 +374,13 @@ def get_node_schema(app_name: str, resource_name: str) -> Any:
     update's `updateFields[].actionType` is one of SET/UNSET/INCREMENT/
     DECREMENT/ADD/REMOVE/ADD_TO_SET/REMOVE_FROM_SET), and human-readable
     field titles/help text from the `input.layout` UI hints.
+
+    Many connectors return ``SCHEMA_AND_LAYOUT``: put ``schema.properties``
+    keys in the node's ``inputs`` (e.g. ``objectName``, not the UI label
+    "File path in bucket"). ``layout.<field>.ui:title`` is the builder
+    label. Lookup dropdowns in ``layout`` may call helper resource names
+    that are **not** in the action picker (S3: ``amazon_s3_fetch_buckets``
+    vs visible action ``amazon_s3_fetch_bucket_names``).
 
     **Call this before guessing a new action's input shape by analogy** — it
     replaces needing a HAR capture for that purpose. `get_node_catalog`
@@ -435,9 +553,19 @@ def save_task_instructions(topic_id: str, agent_id: str, name: str,
 
 @mcp.tool()
 def create_object(object_id: str, name: str, plural_name: str,
-                  description: str = "", project_id: int = 20,
+                  description: str = "", project_id: Optional[int] = None,
                   store: str = "MONGO") -> Any:
-    """Create a custom object/table (entity-type)."""
+    """Create a custom object/table (entity-type).
+
+    ``project_id`` is required. The old default ``20`` was not a real
+    project in every tenant (Ricardo Malca 2026-08-27). Call
+    ``list_projects`` first and pass an id that exists.
+    """
+    if project_id is None:
+        return {
+            "error": "project_id_required",
+            "hint": "Call list_projects and pass a real project id. Do not assume 20.",
+        }
     body = {"id": object_id, "name": name, "pluralName": plural_name,
             "description": description,
             "metadata": {"storeDetails": {"store": store}},
@@ -542,11 +670,56 @@ def query_object_records(object_id: str, limit: int = 50) -> Any:
                     json_body={"page": {"limit": limit}})
 
 
+def _http_node_schema_style(schema: Any) -> Any:
+    """Match the builder SchemaGeneratorField / Use Code Snippet shape.
+
+    HAR 2026-09-08 (HTTP REST node): UI infers schema client-side — no
+    generateJsonSchema call. Saved ``bodySchema`` / ``responseSchema`` look
+    like ``{type, additionalProperties:false, required:[keys],
+    properties:{k:{type, title}}}``. Raw ``/api/utility/json/generateJsonSchema``
+    omits ``title``, ``required``, and ``additionalProperties``.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    out = dict(schema)
+    if out.get("type") == "array" and isinstance(out.get("items"), dict):
+        out["items"] = _http_node_schema_style(out["items"])
+        return out
+    if out.get("type") != "object" or not isinstance(out.get("properties"), dict):
+        return out
+    out["additionalProperties"] = False
+    new_props = {}
+    required = []
+    for key, val in out["properties"].items():
+        pv = _http_node_schema_style(val) if isinstance(val, dict) else val
+        if isinstance(pv, dict) and "title" not in pv:
+            pv = {**pv, "title": key[:1].upper() + key[1:] if key else key}
+        new_props[key] = pv
+        required.append(key)
+    out["properties"] = new_props
+    if required and "required" not in out:
+        out["required"] = required
+    return out
+
+
 @mcp.tool()
-def generate_json_schema(sample_json: dict, version: str = "draft-04") -> Any:
-    """Infer a JSON schema from a sample record."""
-    return _request("POST", "/api/utility/json/generateJsonSchema",
+def generate_json_schema(sample_json: dict, version: str = "draft-04",
+                         http_node: bool = False) -> Any:
+    """Infer a JSON schema from a sample JSON object.
+
+    POST /api/utility/json/generateJsonSchema. The HTTP REST builder's
+    Payload / Response Structure **Use Code Snippet** does this locally
+    (HAR 2026-09-08 — that click never hits this API). Set
+    ``http_node=True`` to wrap the result in the shape the node actually
+    stores: ``inputs.bodySchema`` (request) and ``inputs.responseSchema``
+    (output). Still add ``inputs.body`` values separately — schema alone
+    does not send a payload.
+    """
+    data = _request("POST", "/api/utility/json/generateJsonSchema",
                     json_body={"json": sample_json, "version": version})
+    if http_node:
+        return _http_node_schema_style(data)
+    return data
 
 
 @mcp.tool()
@@ -622,8 +795,16 @@ def list_runs(workflow_id: str, days: int = 7, since_ms: Optional[int] = None,
                 "DEPLOYED_WORKFLOW_ID"]
         runs = []
         for o in res["objects"]:
-            c = o.get("columns", {})
-            runs.append({name: c.get(f"P_{i+1}") for i, name in enumerate(cols)})
+            c = o.get("columns", {}) or {}
+            # PLATFORM aggregation returns named columns (START_TIME, …).
+            # Some other aggregations use P_1/P_2 — accept either.
+            row = {}
+            for i, name in enumerate(cols):
+                if name in c:
+                    row[name] = c.get(name)
+                else:
+                    row[name] = c.get(f"P_{i+1}")
+            runs.append(row)
         note = None
         if not runs:
             note = (f"No runs in the last {days} days. Runs may exist earlier — "
@@ -682,6 +863,81 @@ def get_run_node_executions(execution_instance_id: str, workflow_id: str,
         "deployedWorkflowId": deployed_workflow_id, "test": test, "workflowId": workflow_id,
     }}
     return _request("POST", "/api/workflow-runs/node-executions", json_body=body)
+
+
+def _extract_node_error_payloads(res: Any) -> list:
+    found: list = []
+
+    def walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            payload = obj.get("payload")
+            if isinstance(payload, dict) and (
+                "message" in payload or "rootCauseMessage" in payload
+            ):
+                found.append({
+                    "nodeId": obj.get("nodeId"),
+                    "type": obj.get("type"),
+                    "id": obj.get("id"),
+                    "errorCode": payload.get("errorCode"),
+                    "errorId": payload.get("errorId"),
+                    "message": payload.get("message"),
+                    "rootCauseMessage": payload.get("rootCauseMessage"),
+                })
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+
+    walk(res)
+    return found
+
+
+@mcp.tool()
+def get_run_node_error(run_id: str, node_id: str, workflow_id: str,
+                       start_time_ms: Optional[int] = None,
+                       end_time_ms: Optional[int] = None) -> Any:
+    """Fetch the failing node's error text (HAR 2026-09-08).
+
+    ``list_runs`` / ``get_run_node_executions`` / ``get_test_run_status``
+    only name the failed node. The run UI loads the message via
+    POST /api/lookup lookupType=WORKFLOW_VARIABLE,
+    key ``{runId}.{runId}.{nodeId}``.
+
+    Confirmed payload shape: ``payload.message`` /
+    ``payload.rootCauseMessage`` (example:
+    ``CollectSlotTerminated: Another Tool Invoked``). Aged-out runs return
+    ``inaccessibleObjects`` — retry on a fresh failure. Optional epoch-ms
+    window defaults to the last 24h.
+    """
+    now = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+    start = start_time_ms if start_time_ms is not None else now - 24 * 3600 * 1000
+    end = end_time_ms if end_time_ms is not None else now
+    key = f"{run_id}.{run_id}.{node_id}"
+    res = _request("POST", "/api/lookup", json_body={
+        "type": "ByKeys",
+        "lookupType": "WORKFLOW_VARIABLE",
+        "keys": [key],
+        "options": {
+            "startTime": start,
+            "endTime": end,
+            "workflowId": workflow_id,
+        },
+    })
+    if not isinstance(res, dict):
+        return res
+    inaccessible = (res.get("response") or {}).get("inaccessibleObjects") or []
+    payloads = _extract_node_error_payloads(res)
+    return {
+        "runId": run_id,
+        "nodeId": node_id,
+        "workflowId": workflow_id,
+        "key": key,
+        "inaccessible": inaccessible,
+        "errors": payloads,
+        **({"hint": "Run I/O expired or wrong env — use a fresh failed run."}
+           if inaccessible and not payloads else {}),
+    }
 
 
 @mcp.tool()
