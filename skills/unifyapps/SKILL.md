@@ -69,6 +69,63 @@ Read a **second** module only in these cases (the pieces live in different files
 
 A button never calls an automation by itself. The page has a Data Source that wraps `callables_call_automation`. An automation is never visible to an agent until it is registered as a tool.
 
+## Raw API shapes confirmed from the UI (2026-11-17, Belcorp prod)
+
+The MCP `list_runs` and a guessed `lookup` payload both failed with HTTP 500 (`list_runs` fixed in `unifyapps-mcp/server.py` on 2026-11-17; restart the MCP to pick it up).
+These are the shapes the web UI itself sends (captured by hooking fetch on
+`https://unifyapps.prod.belcorp.biz`). Use them via `lookup` (raw pass-through)
+or, when the MCP cannot express them, from the browser with the user's session.
+
+**Why `list_runs` 500s:** it projects `FAILED_NODES`, which this tenant rejects
+(`Invalid Projection : FAILED_NODES`, ReportingService). The UI never asks for
+it. `FAILURE_COUNT` is valid. Fix: drop `FAILED_NODES`, use `FAILURE_COUNT`.
+
+**Runs of one automation** — `POST /api/aggregation`
+```json
+{"entityType":"WORKFLOW_EXECUTION","group":"PLATFORM","includeTotalHits":true,
+ "filter":{"op":"AND","values":[{"op":"AND","values":[
+   {"op":"IN","field":"WORKFLOW_ID","values":["<automationId>"]},
+   {"op":"IN","field":"CONCURRENT_EXECUTION","values":[false]}]}]},
+ "additional":{"workflowId":"<automationId>"},
+ "timeFilter":{"since":<ms>,"until":<ms>},
+ "sorts":[{"field":"START_TIME","order":"DESC"}],
+ "projections":[{"name":"ID"},{"name":"STATUS"},{"name":"START_TIME"}],
+ "page":{"limit":200,"offset":0}}
+```
+Rows come back as `objects[].columns.<FIELD>`. Valid fields:
+`POST /api/aggregation/metadata` with `{"group":"PLATFORM","entityType":"WORKFLOW_EXECUTION","additionalParams":{"workflowId":"<id>"}}`
+(63 fields, incl. `ID, STATUS, START_TIME, END_TIME, EXECUTION_TIME, WORKFLOW_ID,
+DEPLOYED_WORKFLOW_ID, PARENT_EXECUTION_INSTANCE_ID, ROOT_EXECUTION_INSTANCE_ID,
+IS_CHILD_EXECUTION_INSTANCE, FAILURE_COUNT, CASE_ID`). `limit` 200 works.
+
+**Lookup by id (any asset)** — `POST /api/lookup`
+`{"type":"ByKeys","keys":["<id>"],"lookupType":"WORKFLOW_DEFINITION"}` →
+`response.objects[<id>]` is the full definition (nodes, edges, name). Batches of
+10 keys work. `{"type":"Query",...}` is NOT valid (500). `lookupType:"USER"` works
+the same way.
+
+**List all automations** — `POST /api/aggregation` with `entityType:"WorkflowDefinition"`,
+`group:"STANDARD"`, filter `(standard EQUAL false OR standard MISSING) AND d EQUAL false`,
+projections `id,name,deployed,trigger,pId,tags,cTm,mTm`, sorts `cTm DESC`,
+paged by 200. Belcorp prod had 917.
+
+**Who calls automation X (reverse dependencies).** The UI Dependencies tab
+calls `POST /api/asset-dependency/dependencies` with
+`{"assetClass":"WORKFLOW_DEFINITION","assetId":"<id>","assetVersion":"<n>"}`
+and it returned HTTP 500 server-side for the asset tested, so do not rely on it.
+Reliable method, two independent ways:
+1. Static: list all definitions (above), `ByKeys` them in batches of 10, and keep
+   those whose `nodes[].inputs` contain X's id (`CALL_WORKFLOW` /
+   `callables_call_automation`, `inputs.automationId`). ~3 minutes for 917.
+2. Runtime: query X's runs with `PARENT_EXECUTION_INSTANCE_ID`, then query
+   `WORKFLOW_EXECUTION` filtered by `ID IN [parents]` projecting `WORKFLOW_ID`.
+Static misses agent tools and app data sources; runtime only sees callers that ran
+in the window.
+
+Session note: the browser calls need no cookie handling (same-origin fetch from
+an open UnifyApps tab). Do not print URLs with query strings or response bodies
+through the browser JS tool; the tool blocks them.
+
 ## Reporting style
 
 Be concrete about confirmed vs guessed. Show the actual server message on

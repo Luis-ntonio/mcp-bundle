@@ -15,6 +15,7 @@ cookie from DevTools and update the env var.
 
 import os
 import json
+import re
 import base64
 import secrets
 import string
@@ -98,21 +99,76 @@ def _request(method: str, path: str, *, json_body: Optional[Any] = None) -> Any:
         return {"raw": text[:5000]}
 
 
+def _aggregate_dropping_bad_projections(body: dict, max_retries: int = 5) -> Any:
+    """POST /api/aggregation; if the server rejects a projection
+    ("Invalid Projection : NAME"), drop it and retry. Returns the response
+    (an extra ``droppedProjections`` list is added when anything was dropped).
+
+    Confirmed 2026-11-17 (Belcorp prod): WORKFLOW_EXECUTION/PLATFORM rejects
+    FAILED_NODES with HTTP 500 ReportingService "Invalid Projection"; valid
+    fields come from POST /api/aggregation/metadata. FAILURE_COUNT is valid.
+    """
+    dropped: list = []
+    res: Any = None
+    for _ in range(max_retries + 1):
+        res = _request("POST", "/api/aggregation", json_body=body)
+        if isinstance(res, dict) and res.get("error") == "http_error":
+            m = re.search(r"Invalid Projection\s*:\s*([A-Za-z0-9_.]+)", str(res.get("body", "")))
+            if m and m.group(1) in [p.get("name") for p in body.get("projections", [])]:
+                bad = m.group(1)
+                body["projections"] = [p for p in body["projections"] if p.get("name") != bad]
+                dropped.append(bad)
+                continue
+        break
+    if dropped and isinstance(res, dict):
+        res["droppedProjections"] = dropped
+    return res
+
+
+
 # ----------------------------------------------------------------------------
 # Automations
 # ----------------------------------------------------------------------------
 
 @mcp.tool()
 def list_automations(query: str = "", limit: int = 30, offset: int = 0) -> Any:
-    """List automations via the lookup endpoint."""
-    body = {
-        "type": "ByQuery",
-        "lookupType": "ENTITY",
-        "options": {"entity_type": "platform_automation"},
-        "query": query,
-        "page": {"limit": limit, "offset": offset},
-    }
-    return _request("POST", "/api/lookup", json_body=body)
+    """List the tenant's automations (name, id, deployed, trigger, project),
+    newest first. ``query`` filters by name (case-insensitive substring).
+
+    Uses POST /api/aggregation on WorkflowDefinition/STANDARD, the same call
+    the Automations page makes. (The old lookup on platform_automation only
+    returned platform-owned automations, not the user's.)
+    """
+    rows: list = []
+    page_off = 0
+    while True:
+        body = {
+            "entityType": "WorkflowDefinition", "group": "STANDARD",
+            "includeTotalHits": True,
+            "filter": {"op": "AND", "values": [{"op": "AND", "values": [
+                {"op": "AND", "values": [{"op": "OR", "values": [
+                    {"field": "standard", "op": "EQUAL", "values": [False]},
+                    {"field": "standard", "op": "MISSING"}]}]},
+                {"op": "EQUAL", "field": "d", "values": [False]}]}]},
+            "sorts": [{"field": "cTm", "order": "DESC"}],
+            "projections": [{"name": n} for n in (
+                "id", "name", "deployed", "trigger", "pId", "tags", "cTm", "mTm")],
+            "page": {"limit": 200, "offset": page_off},
+        }
+        res = _request("POST", "/api/aggregation", json_body=body)
+        if not (isinstance(res, dict) and "objects" in res):
+            return res
+        rows.extend(o.get("columns", {}) or {} for o in res["objects"])
+        if not res.get("hasMore"):
+            break
+        page_off += 200
+    q = (query or "").strip().lower()
+    if q:
+        rows = [r for r in rows if q in str(r.get("name", "")).lower()
+                or q == str(r.get("id", "")).lower()]
+    page = rows[offset:offset + limit]
+    return {"total": len(rows), "offset": offset, "count": len(page),
+            "automations": page}
 
 
 @mcp.tool()
@@ -266,35 +322,99 @@ def open_editing_session(automation_id: str, session_id: Optional[str] = None) -
     return _request("POST", "/api/collaborators/connect", json_body=body)
 
 
-@mcp.tool()
-def run_automation(automation_id: str, parameters: Optional[dict] = None,
-                   synchronous: bool = True) -> Any:
-    """Execute an automation (POST /api/workflow/execute/node)."""
-    body = {
-        "context": {"appName": "callables", "resourceName": "callables_call_automation"},
-        "inputs": {
-            "automationId": "694bceba315ca84a35e775e4",
-            "synchronous": synchronous,
-            "parameters": {"automation_id": automation_id, **(parameters or {})},
-            "runtimeConnections": {}, "version": "-1",
-        },
-    }
-    return _request("POST", "/api/workflow/execute/node", json_body=body)
-
-@mcp.tool()
-def execute_automation(automation_id: str, parameters: Optional[dict] = None,
-                   synchronous: bool = True) -> Any:
-    """Execute an automation (POST /api/workflow/execute/node)."""
+def _execute_node_call_automation(automation_id: str,
+                                  parameters: Optional[dict] = None,
+                                  synchronous: bool = True) -> Any:
+    """POST /api/workflow/execute/node wrapping callables_call_automation."""
     body = {
         "context": {"appName": "callables", "resourceName": "callables_call_automation"},
         "inputs": {
             "automationId": automation_id,
             "synchronous": synchronous,
-            "parameters": {**(parameters or {})},
+            "parameters": dict(parameters or {}),
             "runtimeConnections": {}, "version": "-1",
         },
     }
     return _request("POST", "/api/workflow/execute/node", json_body=body)
+
+
+@mcp.tool()
+def run_automation(automation_id: str, parameters: Optional[dict] = None,
+                   source_run_id: Optional[str] = None,
+                   type: str = "FROM_START") -> Any:
+    """Run an automation the way the builder's Run / Rerun button does.
+
+    POST /api/workflow/re-trigger-execution -- contract confirmed
+    2026-11-11 from a HAR of the UI running and re-running an automation:
+
+        {"payload": {...START node inputs, FLAT...},
+         "workflowDefinitionId": automation_id,
+         "type": "FROM_START",
+         "sourceRunId": "<only when re-running>"}
+        -> 200 {"instanceId": "<execution instance id>"}
+
+    `automation_id` goes in workflowDefinitionId -- it is the automation id
+    (as get_automation returns), NOT deploymentState.deployedDefinitionId.
+    `parameters` becomes `payload`, flat, NOT wrapped in "setup".
+    `source_run_id` re-runs an already registered execution; omit it for a
+    fresh run. `type` was only ever observed as "FROM_START".
+
+    ASYNC: the response is just {"instanceId": ...}; it says nothing about
+    whether the run succeeded. Poll with list_runs(automation_id) or
+    get_run_node_executions, and get_run_node_error for a failing node.
+
+    Do NOT use /api/workflow/execute/node for this -- that endpoint runs a
+    single connector node inline (the UI uses it for things like
+    fetch_records), and with callables_call_automation it answers 500
+    `forbidden datasource: not found` for custom automations in this tenant.
+    See execute_automation for that path and why it is kept.
+    """
+    body = {
+        "payload": dict(parameters or {}),
+        "workflowDefinitionId": automation_id,
+        "type": type,
+    }
+    if source_run_id:
+        body["sourceRunId"] = source_run_id
+    return _request("POST", "/api/workflow/re-trigger-execution", json_body=body)
+
+
+@mcp.tool()
+def execute_automation(automation_id: str, parameters: Optional[dict] = None,
+                       synchronous: bool = True) -> Any:
+    """Invoke an automation as a CALLABLE and get its result synchronously.
+
+    POST /api/workflow/execute/node with callables_call_automation. Unlike
+    run_automation this returns the callable's own output rather than an
+    instanceId, which is why it is kept -- but in this tenant it answers
+    500 `forbidden datasource: not found` for custom automations, while
+    standard platform ones work (that is how
+    get_automation_best_practice_score runs). Prefer run_automation for a
+    real run; use initiate_test for a custom automation while the 500
+    stands.
+    """
+    return _execute_node_call_automation(automation_id, parameters, synchronous)
+
+
+@mcp.tool()
+def get_automation_best_practice_score(automation_id: str,
+                                       category: Optional[str] = None,
+                                       runtime_checks: Optional[list] = None) -> Any:
+    """Best-practice (BPC) score for an automation. Read-only: runs no graph.
+
+    Wraps the standard platform automation `Best Practice | Automation |
+    Get Score` (694bceba315ca84a35e775e4), whose START node takes
+    {automation_id, category, runtime_checks}. Returns
+    {score, automationId, automationName, totalChecks, passedChecks, success}.
+    success=false with automationName "NOT FOUND" means the id does not
+    exist. `category` is treated as "All" when omitted.
+    """
+    params: dict = {"automation_id": automation_id}
+    if category is not None:
+        params["category"] = category
+    if runtime_checks is not None:
+        params["runtime_checks"] = runtime_checks
+    return _execute_node_call_automation("694bceba315ca84a35e775e4", params, True)
 
 # ----------------------------------------------------------------------------
 # Tools / building blocks
@@ -430,7 +550,14 @@ def get_automation_start_schema(automation_id: str) -> Any:
 
 @mcp.tool()
 def lookup(payload: dict) -> Any:
-    """Raw pass-through to POST /api/lookup (generic query engine)."""
+    """Raw pass-through to POST /api/lookup (generic query engine).
+
+    Confirmed shapes (UI-captured 2026-11-17). Fetch by id:
+      {"type": "ByKeys", "keys": ["<id>", ...], "lookupType": "WORKFLOW_DEFINITION"}
+    -> response.objects[<id>] = full definition (nodes, edges, name). Batches of
+    10 keys work; lookupType "USER" works the same way. {"type": "Query", ...}
+    is NOT valid and returns HTTP 500.
+    """
     return _request("POST", "/api/lookup", json_body=payload)
 
 
@@ -784,15 +911,16 @@ def list_runs(workflow_id: str, days: int = 7, since_ms: Optional[int] = None,
         "sorts": [{"field": "START_TIME", "order": "DESC"}],
         "projections": [{"name": n} for n in (
             "START_TIME", "END_TIME", "STATUS", "EXECUTION_TIME", "ID",
-            "RUN_TIME_TYPE", "START_NODE_OUTPUT", "FAILED_NODES",
-            "DEPLOYED_WORKFLOW_ID")],
+            "RUN_TIME_TYPE", "START_NODE_OUTPUT", "FAILURE_COUNT",
+            "DEPLOYED_WORKFLOW_ID", "PARENT_EXECUTION_INSTANCE_ID",
+            "ROOT_EXECUTION_INSTANCE_ID", "IS_CHILD_EXECUTION_INSTANCE")],
         "page": {"limit": limit, "offset": 0},
     }
-    res = _request("POST", "/api/aggregation", json_body=body)
+    # FAILED_NODES is rejected by this tenant (HTTP 500 "Invalid Projection");
+    # FAILURE_COUNT is valid. Any other rejected field is dropped and retried.
+    res = _aggregate_dropping_bad_projections(body)
     if isinstance(res, dict) and "objects" in res:
-        cols = ["START_TIME", "END_TIME", "STATUS", "EXECUTION_TIME", "ID",
-                "RUN_TIME_TYPE", "START_NODE_OUTPUT", "FAILED_NODES",
-                "DEPLOYED_WORKFLOW_ID"]
+        cols = [p["name"] for p in body["projections"]]
         runs = []
         for o in res["objects"]:
             c = o.get("columns", {}) or {}
@@ -987,7 +1115,8 @@ def get_test_run_status(run_id: str) -> Any:
         "filter": {"op": "IN", "field": "ID", "values": [run_id]},
         "page": {"limit": 30, "offset": 0},
     }
-    res = _request("POST", "/api/aggregation", json_body=body)
+    # Drops any projection the server rejects (e.g. FAILED_NODES) and retries.
+    res = _aggregate_dropping_bad_projections(body)
     if isinstance(res, dict) and "objects" in res:
         runs = [o.get("columns", {}) for o in res["objects"]]
         return {"runId": run_id, "count": len(runs), "runs": runs}

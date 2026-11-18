@@ -663,7 +663,7 @@ trigger).
 
 **Inspect what happened**
 ```
-list_runs(workflow_id)                       # recent runs: STATUS, timing, FAILED_NODES
+list_runs(workflow_id)                       # recent runs: STATUS, timing, FAILURE_COUNT
 get_run_node_executions(run_id, workflow_id, deployed_workflow_id, test=False)
                                               # per-node: status, skipped, retries
 get_executed_definition(deployed_workflow_id) # the exact graph that run executed
@@ -672,7 +672,7 @@ get_executed_definition(deployed_workflow_id) # the exact graph that run execute
   (`days` param). If it comes back empty, that usually means the window is too
   narrow, NOT that there are no runs. Retry with a larger `days` (e.g. 30) before
   concluding there are none.
-- Results newest-first. A run with a non-empty `FAILED_NODES` or non-success
+- Results newest-first. A run with a non-zero `FAILURE_COUNT` or non-success
   `STATUS` is where to look. The `ID` is what you pass to `get_run_node_executions`.
 - A node that failed but shows `SKIPPED=true` was bypassed, not run.
 - `get_run_node_executions` **requires** `workflow_id` + `deployed_workflow_id`
