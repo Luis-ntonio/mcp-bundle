@@ -37,6 +37,14 @@
         "UNIFYAPPS_BASE_URL": "https://unifyapps.prod.belcorp.biz",
         "UNIFYAPPS_PROJECT_ID": "0"
       }
+    },
+    "workato": {
+      "command": "/RUTA/A/unifyapps-mcp/venv/bin/python",
+      "args": ["/RUTA/A/workato-mcp/server.py"],
+      "env": {
+        "WORKATO_COOKIE": "pega_tu_cookie_de_sesion_workato_aqui",
+        "WORKATO_ALLOW_WRITES": "false"
+      }
     }
   }
 }
