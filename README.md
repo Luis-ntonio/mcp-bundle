@@ -1,4 +1,4 @@
-# Bundle: MCPs no oficiales (Snowflake + ISA conversación + UnifyApps) + skills
+# Bundle: MCPs no oficiales (Snowflake + ISA conversación + UnifyApps + Workato) + skills
 
 Contenido de este repo:
 
@@ -19,6 +19,10 @@ unifyapps-mcp/                <- MCP que maneja el builder de UnifyApps (agentes
   README.md
 skills/                       <- skills que se suben al repo (fuente de verdad)
   unifyapps/                  <- split SKILL.md + automations/agents/applications/platform
+workato-mcp/                  <- MCP sobre la API interna de Workato (proyectos, recetas, conexiones,
+  server.py                     jobs; escrituras apagadas por defecto). Python.
+  requirements.txt
+  README.md
 unifyapps-skill-split.md      <- cómo copiar el split a Cursor/Claude + catálogo de cada tool
 isa-eval-skill/               <- skill que orquesta snowflake + isa-conversation para evaluar a ISA
   SKILL.md
@@ -82,24 +86,71 @@ Es el mismo formato — solo cambia dónde vive el archivo:
 
 Copia el contenido de `mcp.json` (el bloque `"mcpServers": {...}`) dentro de
 ese archivo — si ya tienes otros MCPs configurados ahí, solo agrega las
-entradas `"snowflake"`, `"isa-conversation"` y `"unifyapps"` sin borrar las que
-ya existan. Para `unifyapps`, además necesitas pegar tu `UNIFYAPPS_COOKIE`
-vigente (ver `unifyapps-mcp/README.md`). Reinicia Claude Desktop.
+entradas `"snowflake"`, `"isa-conversation"`, `"unifyapps-uat"` y
+`"unifyapps-prod"` sin borrar las que ya existan. Para cada `unifyapps-*`,
+además necesitas pegar la `UNIFYAPPS_COOKIE` vigente de **ese** entorno (ver
+`unifyapps-mcp/README.md`). Reinicia Claude Desktop.
 
 ## 4. Registrar `unifyapps-mcp` en Claude Code
 
 A diferencia de los otros dos, este también se puede registrar directo con la
 CLI (ver `unifyapps-mcp/README.md` para el detalle completo):
 
+Se registra **una vez por entorno** (UAT y PROD tienen URL y cookie distintas;
+la cookie de uno no sirve en el otro):
+
 ```bash
-claude mcp add -s user unifyapps -e UNIFYAPPS_COOKIE="..." \
+# UAT
+claude mcp add -s user unifyapps-uat -e UNIFYAPPS_COOKIE="..." \
   -e UNIFYAPPS_BASE_URL="https://unifyapps.uat.belcorp.biz" \
+  -e UNIFYAPPS_PROJECT_ID="0" -- \
+  /RUTA/A/unifyapps-mcp/venv/bin/python /RUTA/A/unifyapps-mcp/server.py
+
+# PROD
+claude mcp add -s user unifyapps-prod -e UNIFYAPPS_COOKIE="..." \
+  -e UNIFYAPPS_BASE_URL="https://unifyapps.prod.belcorp.biz" \
   -e UNIFYAPPS_PROJECT_ID="0" -- \
   /RUTA/A/unifyapps-mcp/venv/bin/python /RUTA/A/unifyapps-mcp/server.py
 ```
 
+Las tools quedan como `mcp__unifyapps-uat__*` y `mcp__unifyapps-prod__*`.
+En PowerShell usa comillas simples para la cookie si tiene `$`, y la ruta del
+Python del venv es `venv\Scripts\python.exe`.
+
+**Cambiar de URL o de cookie** (la cookie `_at` expira): vuelve a registrar solo
+ese entorno y reinicia la sesión:
+
+```bash
+claude mcp remove unifyapps-prod -s user
+claude mcp add -s user unifyapps-prod ...   # con la cookie/URL nuevas
+```
+
+**Ojo:** los ids (agentes, tasks, automations) pueden ser distintos entre UAT y
+PROD, y toda escritura en PROD se confirma antes de ejecutarla.
+
 `-s user` lo deja disponible en cualquier proyecto/directorio, no solo en el
 que estabas parado al correr el comando.
+
+## 4b. Registrar `workato-mcp` (Claude Code y Cursor)
+
+Usa la **cookie de sesión** de Workato (no un token): DevTools → Network →
+cualquier request a `app.workato.com` → Request Headers → `Cookie`. Debe incluir
+`XSRF-TOKEN-V2` y `_workato_app_session_v2`. Caduca; si las tools dan 401, vuelve
+a copiarla. El entorno al que apunta es el de esa cookie. Las **escrituras vienen
+apagadas**: para habilitarlas pon `WORKATO_ALLOW_WRITES=true` (ver `workato-mcp/README.md`).
+Reusa el venv de `unifyapps-mcp` (ya trae `mcp` y `httpx`).
+
+**Claude Code:**
+
+```bash
+claude mcp add -s user workato -e WORKATO_COOKIE="..."   -e WORKATO_ALLOW_WRITES="false" --   /RUTA/A/unifyapps-mcp/venv/bin/python /RUTA/A/workato-mcp/server.py
+```
+
+**Cursor:** agrega la entrada `"workato"` de `mcp.json` a `~/.cursor/mcp.json`
+(o `<proyecto>/.cursor/mcp.json`), reemplaza las rutas `/RUTA/A/...` y pega la
+cookie. En Windows usa `C:\ruta\unifyapps-mcp\venv\Scripts\python.exe` (barras
+dobles en JSON). Reinicia Cursor y revisa en *Settings → MCP* que salga `workato`
+en verde; la primera tool a llamar es `whoami`.
 
 ## 5. Las skills
 

@@ -172,6 +172,12 @@ El split **no se actualiza solo**. Cuando agregas un `@mcp.tool()`:
 Todas viven en `mcp-bundle/unifyapps-mcp/server.py`. Auth: cookie
 `UNIFYAPPS_COOKIE` + VPN. `whoami` → `auth_failed` = refrescar cookie.
 
+**Entornos:** el MCP se registra una vez por entorno, como `unifyapps-uat` y
+`unifyapps-prod` (tools `mcp__unifyapps-uat__*` / `mcp__unifyapps-prod__*`),
+cada uno con su URL y su cookie. Ver el README raíz §4 y la sección
+"Environments" de `skills/unifyapps/SKILL.md`. Los ids no son portables entre
+entornos.
+
 **Writes de producción** (confirmar con el usuario): `deploy_*`,
 `save_agent_instructions`, `save_task_instructions`,
 `add_automation_as_tool`, `remove_task_tool`, `set_tool_governance`,

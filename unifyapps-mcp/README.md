@@ -192,21 +192,37 @@ tools start returning `auth_failed`, refresh it. **You must be on the VPN** for
 the host to resolve — the MCP server runs on your machine, inside your network.
 
 ### Register with Claude Desktop / Code
+Register **one server per environment** — each has its own base URL and its own
+session cookie (a UAT cookie is not valid on PROD). Tools then show up as
+`mcp__unifyapps-uat__*` / `mcp__unifyapps-prod__*`.
 ```json
 {
   "mcpServers": {
-    "unifyapps": {
+    "unifyapps-uat": {
       "command": "python3",
       "args": ["/absolute/path/to/unifyapps-mcp/server.py"],
       "env": {
-        "UNIFYAPPS_COOKIE": "…",
+        "UNIFYAPPS_COOKIE": "… (UAT)",
         "UNIFYAPPS_BASE_URL": "https://unifyapps.uat.belcorp.biz",
+        "UNIFYAPPS_PROJECT_ID": "0"
+      }
+    },
+    "unifyapps-prod": {
+      "command": "python3",
+      "args": ["/absolute/path/to/unifyapps-mcp/server.py"],
+      "env": {
+        "UNIFYAPPS_COOKIE": "… (PROD)",
+        "UNIFYAPPS_BASE_URL": "https://unifyapps.prod.belcorp.biz",
         "UNIFYAPPS_PROJECT_ID": "0"
       }
     }
   }
 }
 ```
+To change a URL or refresh an expired cookie, re-register only that server
+(`claude mcp remove <name> -s user` then `claude mcp add …`) and restart the
+session. Ids (agents, tasks, automations) are not guaranteed to match across
+environments, and every PROD write should be confirmed first.
 
 ## Auth model note
 The captured requests carried **no `Authorization` header** — auth is the

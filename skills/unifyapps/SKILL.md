@@ -5,8 +5,31 @@ description: Domain knowledge for the UnifyApps MCP (internal API). Session/VPN,
 
 # UnifyApps
 
-Drive UnifyApps via the `unifyapps` MCP (internal API, no public contract).
+Drive UnifyApps via the UnifyApps MCP (internal API, no public contract).
 Needs corporate VPN and a valid `_at` session cookie.
+
+## Environments (UAT vs PROD)
+
+The MCP is registered **once per environment**, each with its own base URL and
+its own session cookie (a UAT cookie does not work on PROD):
+
+| MCP name | Tools are named | Base URL |
+|---|---|---|
+| `unifyapps-uat` | `mcp__unifyapps-uat__*` | `https://unifyapps.uat.belcorp.biz` |
+| `unifyapps-prod` | `mcp__unifyapps-prod__*` | `https://unifyapps.prod.belcorp.biz` |
+
+- **Always say which environment you are acting on** before the first call, and
+  use the matching server's tools. If the user does not say, ask — do not
+  default to PROD.
+- **Ids are not portable.** Agent, task, tool, and automation ids can differ
+  between UAT and PROD. Never reuse an id from one environment in the other;
+  re-resolve it there.
+- **PROD writes need explicit confirmation** every time (`save_*`, `deploy_*`,
+  `delete_*`, `set_*`, `add_*`, `remove_*`). Reads are safe in both.
+- Older docs and traces may mention a single `unifyapps` / `mcp__unifyapps__*`
+  server; that is the pre-split name. Read it as the matching environment above.
+- Changing URL or cookie = re-register that server (`claude mcp remove` +
+  `claude mcp add`, see the root `README.md` §4) and restart the session.
 
 This `SKILL.md` is the **index**. Read **one module** for the work at hand — do
 not load all four unless the task actually spans them (e.g. an app button that
@@ -22,8 +45,9 @@ calls an automation registered as an agent tool).
 
 ## Before anything else
 
-1. **Check the session** — `whoami`. If `auth_failed`, tell the user to refresh
-   `UNIFYAPPS_COOKIE` from DevTools; do not keep retrying.
+1. **Check the session** — `whoami` on the environment you will use (it reports
+   `environment`). If `auth_failed`, tell the user to refresh `UNIFYAPPS_COOKIE`
+   for that environment from DevTools; do not keep retrying.
 2. **VPN must be up.** Connection errors usually mean the VPN dropped, not a bug.
 
 ## Cross-cutting rules (always)

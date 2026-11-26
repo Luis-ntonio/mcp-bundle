@@ -20,13 +20,30 @@
         "PORTAL_UAT_PASSWORD": "tu_password_real"
       }
     },
-    "unifyapps": {
+    "unifyapps-uat": {
       "command": "/RUTA/A/unifyapps-mcp/venv/bin/python",
       "args": ["/RUTA/A/unifyapps-mcp/server.py"],
       "env": {
-        "UNIFYAPPS_COOKIE": "pega_tu_cookie_de_sesion_aqui",
+        "UNIFYAPPS_COOKIE": "pega_tu_cookie_de_sesion_UAT_aqui",
         "UNIFYAPPS_BASE_URL": "https://unifyapps.uat.belcorp.biz",
         "UNIFYAPPS_PROJECT_ID": "0"
+      }
+    },
+    "unifyapps-prod": {
+      "command": "/RUTA/A/unifyapps-mcp/venv/bin/python",
+      "args": ["/RUTA/A/unifyapps-mcp/server.py"],
+      "env": {
+        "UNIFYAPPS_COOKIE": "pega_tu_cookie_de_sesion_PROD_aqui",
+        "UNIFYAPPS_BASE_URL": "https://unifyapps.prod.belcorp.biz",
+        "UNIFYAPPS_PROJECT_ID": "0"
+      }
+    },
+    "workato": {
+      "command": "/RUTA/A/unifyapps-mcp/venv/bin/python",
+      "args": ["/RUTA/A/workato-mcp/server.py"],
+      "env": {
+        "WORKATO_COOKIE": "pega_tu_cookie_de_sesion_workato_aqui",
+        "WORKATO_ALLOW_WRITES": "false"
       }
     }
   }
