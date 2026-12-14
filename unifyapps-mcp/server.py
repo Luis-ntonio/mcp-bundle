@@ -30,7 +30,13 @@ PROJECT_ID = os.environ.get("UNIFYAPPS_PROJECT_ID", "0")
 COOKIE = os.environ.get("UNIFYAPPS_COOKIE", "")
 TIMEZONE = os.environ.get("UNIFYAPPS_TIMEZONE", "America/Lima")
 
-mcp = FastMCP("unifyapps")
+TRANSPORT = os.environ.get("UNIFYAPPS_TRANSPORT", "stdio")   # stdio | streamable-http
+REMOTE = TRANSPORT != "stdio"
+SERVER_HOST = os.environ.get("UNIFYAPPS_HOST", "127.0.0.1")
+SERVER_PORT = int(os.environ.get("UNIFYAPPS_PORT", "8000"))
+PUBLIC_URL = os.environ.get("UNIFYAPPS_PUBLIC_URL", f"http://{SERVER_HOST}:{SERVER_PORT}").rstrip("/")
+
+mcp = FastMCP("unifyapps", host=SERVER_HOST, port=SERVER_PORT)
 
 
 def _trace_id() -> str:
@@ -65,7 +71,8 @@ def _client() -> httpx.Client:
     return httpx.Client(base_url=BASE_URL, http2=True, timeout=60.0)
 
 
-def _request(method: str, path: str, *, json_body: Optional[Any] = None) -> Any:
+def _request(method: str, path: str, *, json_body: Optional[Any] = None,
+             _retried: bool = False) -> Any:
     with _client() as c:
         resp = c.request(
             method,
@@ -73,6 +80,8 @@ def _request(method: str, path: str, *, json_body: Optional[Any] = None) -> Any:
             headers=_headers(json_body=json_body is not None),
             json=json_body,
         )
+    if resp.status_code == 401 and not _retried and _silent_refresh():
+        return _request(method, path, json_body=json_body, _retried=True)
     if resp.status_code in (401, 403):
         return {
             "error": "auth_failed",
@@ -97,6 +106,331 @@ def _request(method: str, path: str, *, json_body: Optional[Any] = None) -> Any:
         return json.loads(decoded)
     except Exception:
         return {"raw": text[:5000]}
+
+
+# ----------------------------------------------------------------------------
+# Browser login (captures the HttpOnly session cookie)
+# ----------------------------------------------------------------------------
+# The session cookie `_at` is HttpOnly + host-only (HAR/DevTools 2026-12-14) and
+# lasts ~24h, so a web page cannot read it and redirecting to /login?returnTo=
+# does not hand it to anyone (probe: callback got no params/cookies). What does
+# work: this server launches the user's Edge/Chrome with its OWN profile and
+# remote debugging, the user signs in once through SSO, and the cookie is read
+# over CDP (Storage.getCookies sees HttpOnly). Later 401s are renewed silently
+# with a headless run of the same profile while the Microsoft session lives.
+# No extra dependency: uses `websockets` (already installed with uvicorn).
+# The cookie is stored in ~/.unifyapps-mcp/session-<host>.json and never
+# returned to the model.
+
+import asyncio
+import pathlib
+import socket
+import subprocess
+import time
+from urllib.parse import urlparse
+
+_HOST = urlparse(BASE_URL).hostname or "unifyapps"
+STATE_DIR = pathlib.Path(os.environ.get("UNIFYAPPS_STATE_DIR",
+                                        str(pathlib.Path.home() / ".unifyapps-mcp")))
+SESSION_FILE = STATE_DIR / f"session-{_HOST}.json"
+PROFILE_DIR = STATE_DIR / f"profile-{_HOST}"
+AUTO_REFRESH = os.environ.get("UNIFYAPPS_AUTO_REFRESH", "1") != "0"
+_BROWSERS = [
+    os.environ.get("UNIFYAPPS_BROWSER", ""),
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/microsoft-edge", "/usr/bin/google-chrome",
+]
+
+
+def _load_saved_cookie() -> None:
+    """Use the saved browser session if it is still valid (it wins over env)."""
+    global COOKIE
+    try:
+        d = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+        if d.get("cookie") and float(d.get("expires", 0)) > time.time() + 60:
+            COOKIE = d["cookie"]
+    except Exception:
+        pass
+
+
+def _save_cookie(cookie: str, expires: float) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    SESSION_FILE.write_text(json.dumps({"cookie": cookie, "expires": expires,
+                                        "savedAt": time.time()}), encoding="utf-8")
+
+
+class _CDP:
+    def __init__(self, ws_url: str):
+        from websockets.sync.client import connect
+        self.ws = connect(ws_url, max_size=None, open_timeout=10)
+        self.n = 0
+
+    def call(self, method: str, params: Optional[dict] = None) -> dict:
+        self.n += 1
+        self.ws.send(json.dumps({"id": self.n, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(self.ws.recv(timeout=15))
+            if msg.get("id") == self.n:
+                return msg.get("result", {})
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def _cookie_valid(cookie: str) -> bool:
+    try:
+        r = httpx.get(f"{BASE_URL}/api/user-context", timeout=20,
+                      headers={"cookie": cookie, "accept": "application/json"})
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _browser_session(headless: bool, timeout: int) -> Optional[dict]:
+    """Open the browser on /login with the dedicated profile and wait for a
+    VALID `_at` cookie. Returns {"cookie", "expires", "names"} or None."""
+    exe = next((p for p in _BROWSERS if p and os.path.exists(p)), None)
+    if not exe:
+        raise RuntimeError("No Edge/Chrome found. Set UNIFYAPPS_BROWSER to its path.")
+    import httpx as _hx
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    args = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={PROFILE_DIR}",
+            "--no-first-run", "--no-default-browser-check",
+            f"{BASE_URL}/login?returnTo=%2F"]
+    if headless:
+        args.insert(1, "--headless=new")
+    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    browser = None
+    result = None
+    try:
+        deadline = time.time() + 20
+        ver = None
+        while time.time() < deadline and ver is None:
+            try:
+                ver = _hx.get(f"http://127.0.0.1:{port}/json/version", timeout=2).json()
+            except Exception:
+                time.sleep(0.5)
+        if ver is None:
+            return None
+        browser = _CDP(ver["webSocketDebuggerUrl"])
+        deadline = time.time() + timeout
+        rejected: set = set()
+        while time.time() < deadline:
+            time.sleep(1.5)
+            cookies = browser.call("Storage.getCookies").get("cookies", [])
+            mine = [c for c in cookies
+                    if _HOST == c["domain"].lstrip(".") or _HOST.endswith("." + c["domain"].lstrip("."))]
+            at = next((c for c in mine if c["name"] == "_at"), None)
+            if not at or at["value"] in rejected:
+                continue
+            header = "; ".join(f'{c["name"]}={c["value"]}' for c in mine)
+            if _cookie_valid(header):
+                result = {"cookie": header, "expires": float(at.get("expires") or time.time() + 3600),
+                          "names": sorted(c["name"] for c in mine)}
+                break
+            # Stale/revoked cookie left in the profile: delete it and restart SSO.
+            rejected.add(at["value"])
+            try:
+                page = next(t for t in _hx.get(f"http://127.0.0.1:{port}/json", timeout=5).json()
+                            if t.get("type") == "page")
+                p = _CDP(page["webSocketDebuggerUrl"])
+                p.call("Network.deleteCookies", {"name": "_at", "domain": at["domain"]})
+                p.call("Page.navigate", {"url": f"{BASE_URL}/login?returnTo=%2F"})
+                p.close()
+            except Exception:
+                pass
+        return result
+    finally:
+        if browser:
+            try:
+                browser.call("Browser.close")
+            except Exception:
+                pass
+            browser.close()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+
+
+def _do_login(headless: bool, timeout: int) -> dict:
+    global COOKIE
+    res = _browser_session(headless, timeout)
+    if not res:
+        return {"ok": False, "error": "login_timeout" if not headless else "silent_login_failed",
+                "hint": "Run the `login` tool (visible browser) and sign in with SSO."}
+    COOKIE = res["cookie"]
+    _save_cookie(res["cookie"], res["expires"])
+    return {"ok": True, "environment": BASE_URL, "cookieNames": res["names"],
+            "expiresAt": datetime.datetime.fromtimestamp(
+                res["expires"], datetime.timezone.utc).isoformat(timespec="seconds"),
+            "savedTo": str(SESSION_FILE)}
+
+
+_refresh_lock = False
+
+
+def _silent_refresh() -> bool:
+    """On a 401: renew the cookie headless, only if a login profile exists."""
+    global _refresh_lock
+    if not AUTO_REFRESH or _refresh_lock or not PROFILE_DIR.exists():
+        return False
+    _refresh_lock = True
+    try:
+        return bool(_do_login(headless=True, timeout=45).get("ok"))
+    except Exception:
+        return False
+    finally:
+        _refresh_lock = False
+
+
+# --- Remote mode: login happens on the USER's machine -----------------------
+# The server cannot open a browser for the user. `login` returns a one-time
+# token + a PowerShell script (generated here, so nothing needs to be installed
+# beforehand). The agent writes it on the user's machine and runs it: it opens
+# Edge/Chrome with a private profile, the user signs in with SSO, the script
+# reads the HttpOnly `_at` cookie over CDP and POSTs it to /session.
+
+_upload_tokens: dict = {}
+
+_LOGIN_PS1 = r"""# unifyapps-login.ps1 - captura la cookie de sesion de UnifyApps y la envia al MCP.
+param([Parameter(Mandatory=$true)][string]$Server,[Parameter(Mandatory=$true)][string]$Token)
+$ErrorActionPreference = 'Stop'
+$Base = '@@BASE@@'
+$HostName = ([Uri]$Base).Host
+$edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe","$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe","$env:ProgramFiles\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $edge) { throw 'No se encontro Edge ni Chrome.' }
+$port = Get-Random -Minimum 20000 -Maximum 60000
+$profileDir = Join-Path $env:USERPROFILE '.unifyapps-login\profile'
+New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
+Start-Process -FilePath $edge -ArgumentList @("--remote-debugging-port=$port","--user-data-dir=`"$profileDir`"",'--no-first-run','--no-default-browser-check',"$Base/login?returnTo=%2F") | Out-Null
+$ver = $null
+for ($i = 0; $i -lt 40 -and -not $ver; $i++) {
+  try { $ver = Invoke-RestMethod "http://127.0.0.1:$port/json/version" -TimeoutSec 2 } catch { Start-Sleep -Milliseconds 500 }
+}
+if (-not $ver) { throw 'El navegador no abrio el puerto de depuracion.' }
+$ws = New-Object System.Net.WebSockets.ClientWebSocket
+$ws.ConnectAsync([Uri]$ver.webSocketDebuggerUrl, [Threading.CancellationToken]::None).Wait()
+$script:cdpId = 0
+function Invoke-Cdp([string]$method) {
+  $script:cdpId++
+  $bytes = [Text.Encoding]::UTF8.GetBytes((@{ id = $script:cdpId; method = $method; params = @{} } | ConvertTo-Json -Compress))
+  $ws.SendAsync([ArraySegment[byte]]$bytes, 'Text', $true, [Threading.CancellationToken]::None).Wait()
+  while ($true) {
+    $sb = New-Object Text.StringBuilder
+    do {
+      $buf = New-Object byte[] 65536
+      $r = $ws.ReceiveAsync([ArraySegment[byte]]$buf, [Threading.CancellationToken]::None).Result
+      [void]$sb.Append([Text.Encoding]::UTF8.GetString($buf, 0, $r.Count))
+    } while (-not $r.EndOfMessage)
+    $o = $sb.ToString() | ConvertFrom-Json
+    if ($o.id -eq $script:cdpId) { return $o.result }
+  }
+}
+Write-Host 'Inicia sesion con Microsoft en la ventana que se abrio (hasta 5 minutos)...'
+$deadline = (Get-Date).AddMinutes(5); $cookie = $null; $exp = 0
+while ((Get-Date) -lt $deadline -and -not $cookie) {
+  Start-Sleep -Seconds 2
+  $cs = @((Invoke-Cdp 'Storage.getCookies').cookies | Where-Object { $d = $_.domain.TrimStart('.'); $d -eq $HostName -or $HostName.EndsWith('.' + $d) })
+  $at = $cs | Where-Object { $_.name -eq '_at' } | Select-Object -First 1
+  if (-not $at) { continue }
+  $hdr = ($cs | ForEach-Object { "$($_.name)=$($_.value)" }) -join '; '
+  # PowerShell 5.1 ignora el header Cookie en -Headers: se valida con WebSession.
+  $sess = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+  foreach ($c in $cs) { try { $sess.Cookies.Add((New-Object System.Net.Cookie($c.name, $c.value, '/', $HostName))) } catch { } }
+  try {
+    Invoke-WebRequest "$Base/api/user-context" -WebSession $sess -UseBasicParsing -TimeoutSec 20 | Out-Null
+    $cookie = $hdr; $exp = [double]$at.expires
+  } catch { }
+}
+if (-not $cookie) { throw 'No se obtuvo una sesion valida a tiempo.' }
+$body = @{ cookie = $cookie; expires = $exp } | ConvertTo-Json -Compress
+$resp = Invoke-RestMethod -Method Post -Uri "$Server/session" -Headers @{ Authorization = "Bearer $Token" } -ContentType 'application/json' -Body $body
+try { Invoke-Cdp 'Browser.close' | Out-Null } catch { }
+Write-Host ("Listo: " + ($resp | ConvertTo-Json -Compress))
+"""
+
+
+def _session_status() -> dict:
+    if not COOKIE:
+        return {"loggedIn": False}
+    ok = _cookie_valid(COOKIE)
+    out: dict = {"loggedIn": ok, "environment": BASE_URL}
+    try:
+        d = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+        out["expiresAt"] = datetime.datetime.fromtimestamp(
+            float(d["expires"]), datetime.timezone.utc).isoformat(timespec="seconds")
+    except Exception:
+        pass
+    return out
+
+
+def _remote_login_instructions(force: bool) -> dict:
+    if not force:
+        st = _session_status()
+        if st.get("loggedIn"):
+            return {"status": "ok", "message": "Ya hay una sesion valida.", **st}
+    now = time.time()
+    for k in [k for k, v in _upload_tokens.items() if v < now]:
+        _upload_tokens.pop(k, None)
+    token = secrets.token_urlsafe(32)
+    _upload_tokens[token] = now + 600
+    return {
+        "status": "login_required",
+        "environment": BASE_URL,
+        "steps": [
+            "1. En la maquina del USUARIO (donde corre este agente) crea el archivo "
+            "%USERPROFILE%\\.unifyapps-login\\unifyapps-login.ps1 con el contenido de `script`, "
+            "si no existe o si cambio. No hace falta instalar nada: solo PowerShell y Edge/Chrome.",
+            "2. Ejecuta `run` EN POWERSHELL (si usas otro shell, reemplaza $env:USERPROFILE por la ruta del home). Ya trae la URL del MCP y un token de un solo uso, valido 10 min. "
+            "Se abre una ventana de Edge.",
+            "3. Pidele al usuario que inicie sesion con Microsoft en esa ventana (hasta 5 min). "
+            "El script cierra el navegador y sube la cookie solo.",
+            "4. Llama a `login_status` para confirmar. No imprimas ni guardes la cookie.",
+        ],
+        "script": _LOGIN_PS1.replace("@@BASE@@", BASE_URL),
+        "run": ("powershell -NoProfile -ExecutionPolicy Bypass -File "
+                "\"$env:USERPROFILE\\.unifyapps-login\\unifyapps-login.ps1\" "
+                f"-Server {PUBLIC_URL} -Token {token}"),
+        "tokenExpiresInSecs": 600,
+    }
+
+
+@mcp.custom_route("/session", methods=["POST"])
+async def _session_upload(request):
+    from starlette.responses import JSONResponse
+    global COOKIE
+    auth = request.headers.get("authorization", "")
+    token = auth[7:] if auth.lower().startswith("bearer ") else ""
+    exp_at = _upload_tokens.pop(token, 0) if token else 0
+    if not exp_at or exp_at < time.time():
+        return JSONResponse({"ok": False, "error": "invalid_or_expired_token"}, status_code=401)
+    try:
+        body = await request.json()
+        cookie, expires = str(body["cookie"]), float(body["expires"])
+    except Exception:
+        return JSONResponse({"ok": False, "error": "bad_body"}, status_code=400)
+    if not await asyncio.to_thread(_cookie_valid, cookie):
+        return JSONResponse({"ok": False, "error": "cookie_rejected_by_unifyapps"}, status_code=422)
+    COOKIE = cookie
+    _save_cookie(cookie, expires)
+    return JSONResponse({"ok": True, "environment": BASE_URL,
+                         "expiresAt": datetime.datetime.fromtimestamp(
+                             expires, datetime.timezone.utc).isoformat(timespec="seconds")})
+
+
+
+_load_saved_cookie()
 
 
 def _aggregate_dropping_bad_projections(body: dict, max_retries: int = 5) -> Any:
@@ -559,6 +893,27 @@ def lookup(payload: dict) -> Any:
     is NOT valid and returns HTTP 500.
     """
     return _request("POST", "/api/lookup", json_body=payload)
+
+
+@mcp.tool()
+async def login(timeout_secs: int = 300, force: bool = False) -> Any:
+    """Sign in to UnifyApps (SSO) and store the session cookie (~24h).
+
+    LOCAL (stdio): opens Edge/Chrome here, the user signs in, the HttpOnly `_at`
+    cookie is read over CDP. REMOTE (server mode): returns `status` + `script` +
+    `run` + `steps`: write the script on the USER's machine, run it, the user
+    signs in, and it uploads the cookie to this server. Call `login_status`
+    afterwards. The cookie value is never returned. Skips everything when a valid
+    session already exists, unless force=True."""
+    if REMOTE:
+        return _remote_login_instructions(force)
+    return await asyncio.to_thread(_do_login, False, timeout_secs)
+
+
+@mcp.tool()
+def login_status() -> Any:
+    """Is there a valid UnifyApps session on this server? ({loggedIn, expiresAt})"""
+    return _session_status()
 
 
 @mcp.tool()
@@ -1917,5 +2272,240 @@ def deploy_application(interface_id: str) -> Any:
                     json_body={})
 
 
+# ----------------------------------------------------------------------------
+# Hosted MCP servers  (UI: /p/0/mcp-servers)
+# ----------------------------------------------------------------------------
+# HAR 2026-12-14 (UAT). NOT the same thing as this MCP: these are MCP servers
+# that UnifyApps *hosts* for other clients (Confluence, sheets, ...).
+#   e_mcp_server          POST /api/entity            -> also auto-creates an API
+#                         Platform collection (properties.apiCollectionId) with
+#                         endpoint POST {BASE}/api-endpoint/<name>/mcp/streamableHTTP
+#   e_mcp_server_tool     POST /api/entity            properties = {name,
+#                         description, serverId, context{appName,resourceName},
+#                         inputs{...node inputs...}, output}
+#   e_prompt              POST /api/entity (project-scoped; messages+inputSchema)
+#   e_mcp_server_prompt   POST /api/entity/e_mcp_server_prompt/saveBulkEntities
+#                         {templateId: <e_prompt id>, serverId}
+# Create/update request bodies were NOT in the HAR (only responses): the create
+# shape {"entityType", "properties", "tags"} is inferred from the responses.
+# Updates use the usual GET -> mutate -> POST /api/entity/update with version.
+
+def _entity_aggregate(entity_type: str, filt: Optional[dict] = None,
+                      projections: Optional[list] = None, limit: int = 100) -> Any:
+    body: dict = {
+        "entityType": entity_type, "group": "ENTITY", "includeTotalHits": True,
+        "sorts": [{"field": "cTm", "order": "DESC"}],
+        "projections": projections or [{"name": "id"}, {"name": "properties_name"},
+                                        {"name": "mTm"}],
+        "page": {"limit": limit, "offset": 0},
+    }
+    if filt:
+        body["filter"] = {"op": "AND", "values": [filt]}
+    return _request("POST", "/api/aggregation", json_body=body)
+
+
+@mcp.tool()
+def list_mcp_servers(limit: int = 100) -> Any:
+    """List hosted MCP servers (e_mcp_server): id, name, description, enabled."""
+    return _entity_aggregate(
+        "e_mcp_server",
+        projections=[{"name": "id"}, {"name": "properties_name"},
+                     {"name": "properties_description"},
+                     {"name": "properties_enabled"},
+                     {"name": "properties_apiCollectionId"}, {"name": "mTm"}],
+        limit=limit)
+
+
+@mcp.tool()
+def get_mcp_server(server_id: str) -> Any:
+    """Fetch a hosted MCP server entity. Includes properties.apiCollectionId,
+    properties.enabled and properties.settings. The MCP URL is
+    {BASE}/api-endpoint/<name>/mcp/streamableHTTP."""
+    res = _request("GET", f"/api/entity/e_mcp_server/{server_id}")
+    if isinstance(res, dict) and "properties" in res:
+        name = res["properties"].get("name")
+        res["mcpUrl"] = f"{BASE_URL}/api-endpoint/{name}/mcp/streamableHTTP"
+    return res
+
+
+@mcp.tool()
+def create_mcp_server(name: str, description: str = "",
+                      tags: Optional[list] = None) -> Any:
+    """Create a hosted MCP server (UAT/PROD write). It is created disabled
+    (enabled=false) and UnifyApps auto-creates its API collection + the
+    streamableHTTP endpoint. `name` becomes part of the URL path: keep it
+    lowercase, no spaces."""
+    ent = {"entityType": "e_mcp_server",
+           "properties": {"name": name, "standard": False,
+                          "description": description or name},
+           "tags": tags or []}
+    return _request("POST", "/api/entity", json_body=ent)
+
+
+@mcp.tool()
+def update_mcp_server(server_id: str, description: Optional[str] = None,
+                      list_changed: Optional[list] = None,
+                      enabled: Optional[bool] = None) -> Any:
+    """Update a hosted MCP server: read -> mutate -> POST /api/entity/update.
+
+    list_changed: notification list, subset of ["tools","prompts"] (confirmed
+    from the Settings tab). `enabled` is stored in properties.enabled but the
+    UI toggle was not captured, so setting it is UNCONFIRMED — verify with
+    get_mcp_server afterwards."""
+    ent = _request("GET", f"/api/entity/e_mcp_server/{server_id}")
+    if not isinstance(ent, dict) or "properties" not in ent:
+        return {"error": "could_not_fetch_server", "detail": ent}
+    p = ent["properties"]
+    if description is not None:
+        p["description"] = description
+    if list_changed is not None:
+        p.setdefault("settings", {}).setdefault("notification", {})["listChanged"] = list_changed
+    if enabled is not None:
+        p["enabled"] = enabled
+    return _request("POST", "/api/entity/update", json_body=ent)
+
+
+@mcp.tool()
+def list_mcp_server_tools(server_id: str, limit: int = 200) -> Any:
+    """List the tools (e_mcp_server_tool) of a hosted MCP server."""
+    return _entity_aggregate(
+        "e_mcp_server_tool",
+        {"op": "EQUAL", "field": "properties.serverId", "values": [server_id]},
+        projections=[{"name": "id"}, {"name": "properties_name"},
+                     {"name": "properties_description"}, {"name": "mTm"}],
+        limit=limit)
+
+
+@mcp.tool()
+def get_mcp_server_tool(tool_id: str) -> Any:
+    """Fetch one hosted-MCP tool (e_mcp_server_tool), full inputs included."""
+    return _request("GET", f"/api/entity/e_mcp_server_tool/{tool_id}")
+
+
+def _kv(items: Optional[dict]) -> list:
+    return [{"key": k, "value": v} for k, v in (items or {}).items()]
+
+
+@mcp.tool()
+def add_mcp_http_tool(server_id: str, name: str, description: str,
+                      base_url: str, path: str = "/", http_method: str = "GET",
+                      headers: Optional[dict] = None,
+                      query_params: Optional[dict] = None,
+                      content_type: str = "application/json",
+                      ssl_verify: bool = True,
+                      timeout_secs: int = -1,
+                      extra_inputs: Optional[dict] = None) -> Any:
+    """Add an HTTP tool (custom_http_endpoint -> custom_http_endpoint_execute,
+    the "Ejecutar solicitud REST" node) to a hosted MCP server. UAT/PROD write.
+
+    Mirrors the tool saved in the HAR (google.com): authType=CUSTOM,
+    connectionType=DIRECT, no stored Connection. Put credentials in `headers`
+    (they are saved in clear text on the tool — a Connection would be better,
+    but how a tool references one was not captured). headers/query_params are
+    {key: value} dicts. `extra_inputs` overrides/extends the raw node inputs
+    (e.g. headersList, pathParamsList, followRedirects)."""
+    method = http_method.upper()
+    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+        return {"error": "bad_http_method", "got": http_method}
+    inputs = {
+        "isAsync": False, "enableProxy": False,
+        "requestTimeoutInSecs": timeout_secs, "httpMethod": method,
+        "connectionType": "DIRECT", "sslVerify": ssl_verify,
+        "path": path, "baseUrl": base_url.rstrip("/"),
+        "httpVersion": "HTTP_2", "responseContentType": "HEADER_BASED",
+        "followRedirects": "NORMAL", "authType": "CUSTOM",
+        "requestContentType": content_type, "ignoreTrailingSlashes": False,
+        "certificateType": "CERT_STRING",
+    }
+    if headers:
+        inputs["headersList"] = _kv(headers)
+    if query_params:
+        inputs["queryParamsList"] = _kv(query_params)
+    if extra_inputs:
+        inputs.update(extra_inputs)
+    ent = {"entityType": "e_mcp_server_tool", "properties": {
+        "name": name, "description": description, "serverId": server_id,
+        "context": {"appName": "custom_http_endpoint",
+                    "resourceName": "custom_http_endpoint_execute"},
+        "inputs": inputs, "output": {"content": [], "isError": False}}}
+    return _request("POST", "/api/entity", json_body=ent)
+
+
+@mcp.tool()
+def update_mcp_server_tool(tool_id: str, name: Optional[str] = None,
+                           description: Optional[str] = None,
+                           inputs: Optional[dict] = None) -> Any:
+    """Edit a hosted-MCP tool: GET -> mutate -> POST /api/entity/update.
+    `inputs` is MERGED into the existing node inputs."""
+    ent = _request("GET", f"/api/entity/e_mcp_server_tool/{tool_id}")
+    if not isinstance(ent, dict) or "properties" not in ent:
+        return {"error": "could_not_fetch_tool", "detail": ent}
+    p = ent["properties"]
+    if name is not None:
+        p["name"] = name
+    if description is not None:
+        p["description"] = description
+    if inputs:
+        p.setdefault("inputs", {}).update(inputs)
+    return _request("POST", "/api/entity/update", json_body=ent)
+
+
+@mcp.tool()
+def delete_mcp_server_tool(tool_id: str) -> Any:
+    """Delete a hosted-MCP tool. Confirmed live (UAT 2026-12-14): the
+    hierarchical endpoint with requestType DELETED (deleteBulkEntities and
+    REST DELETE both return 405 for this entity type)."""
+    ent = _request("GET", f"/api/entity/e_mcp_server_tool/{tool_id}")
+    if not isinstance(ent, dict) or "properties" not in ent:
+        return {"error": "could_not_fetch_tool", "detail": ent}
+    return hierarchical_entity(ent, request_type="DELETED")
+
+
+@mcp.tool()
+def list_mcp_server_prompts(server_id: str, limit: int = 200) -> Any:
+    """List prompt links of a hosted MCP server (e_mcp_server_prompt ->
+    templateId = e_prompt id)."""
+    return _entity_aggregate(
+        "e_mcp_server_prompt",
+        {"op": "EQUAL", "field": "properties.serverId", "values": [server_id]},
+        projections=[{"name": "id"}, {"name": "properties_templateId"},
+                     {"name": "properties_serverId"}],
+        limit=limit)
+
+
+@mcp.tool()
+def create_prompt(name: str, messages: list, description: str = "",
+                  input_schema: Optional[dict] = None,
+                  tags: Optional[list] = None,
+                  project_id: Optional[int] = None) -> Any:
+    """Create a reusable prompt (e_prompt) for hosted MCP servers.
+
+    messages = [{"role": "user"|"assistant", "content": "..."}]. Use {{var}}
+    placeholders only if input_schema declares them (placeholder syntax was not
+    captured: check in the UI). Create is POST /api/entity (name+description),
+    then the messages/inputSchema are saved with POST /api/entity/update, as the
+    UI does. Link it with add_prompt_to_mcp_server."""
+    props: dict = {"name": name, "description": description or name}
+    ent: dict = {"entityType": "e_prompt", "properties": props, "tags": tags or []}
+    if project_id is not None:
+        ent["projectId"] = project_id
+    created = _request("POST", "/api/entity", json_body=ent)
+    if not isinstance(created, dict) or "id" not in created:
+        return created
+    created["properties"]["messages"] = messages
+    created["properties"]["inputSchema"] = input_schema or {"type": "object", "properties": {}}
+    return _request("POST", "/api/entity/update", json_body=created)
+
+
+@mcp.tool()
+def add_prompt_to_mcp_server(server_id: str, prompt_id: str) -> Any:
+    """Link a prompt (e_prompt) to a hosted MCP server. Confirmed:
+    POST /api/entity/e_mcp_server_prompt/saveBulkEntities."""
+    ent = {"entityType": "e_mcp_server_prompt",
+           "properties": {"templateId": prompt_id, "serverId": server_id}}
+    return _request("POST", "/api/entity/e_mcp_server_prompt/saveBulkEntities",
+                    json_body=[ent])
+
+
 if __name__ == "__main__":
-    mcp.run()
+    mcp.run(transport=TRANSPORT)
